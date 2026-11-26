@@ -1,8 +1,8 @@
 ---
 type: index
 title: "Bug Tracker — talyn"
-description: "Individual bug entries for talyn, one file per bug. 449 bugs (numbered 1–450) discovered across audit passes."
-timestamp: "2026-11-13T00:00:00Z"
+description: "Individual bug entries for talyn, one file per bug. 451 bugs (numbered 1–452) discovered across audit passes."
+timestamp: "2026-11-26T00:00:00Z"
 ---
 
 # Bugs — talyn
@@ -18,20 +18,20 @@ Sorted by bug number. See individual bug files for details.
 | Critical | 63 |
 | High | 148 |
 | Medium-High | 37 |
-| Medium | 86 |
+| Medium | 87 |
 | Medium-Mid | 11 |
 | Medium-Low | 22 |
-| Low | 82 |
-| **Total** | **449** |
+| Low | 83 |
+| **Total** | **451** |
 
 ## Summary by Status
 
 | Status | Count |
 |---|---:|
 | Fixed | 433 |
-| Open | 2 |
+| Open | 4 |
 | False Positive | 14 |
-| **Total** | **449** |
+| **Total** | **451** |
 
 ## All Bugs
 
@@ -486,4 +486,6 @@ Sorted by bug number. See individual bug files for details.
 | [448](448.md) | BTree `replace()` shares BUG-422's swallow (`insert_in_node(...) catch return null`) | Medium | Fixed |
 | [449](449.md) | `import talyn` fails outright on Python 3.13/3.13t (`_py_all_tasks` is 3.14+) | High | Fixed |
 | [450](450.md) | `enter_or_leave_task` double-syncs the shared 3.13 current-task registry | High | Fixed |
+| [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Open |
+| [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | Open |
 
