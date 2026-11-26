@@ -102,14 +102,28 @@ fn talyn_module_exec(module: *python_c.PyObject) callconv(.c) c_int {
     errdefer deinitialize_talyn_types();
 
     // Populate the module with the Talyn types.
+    // BUG-451: PyModule_AddObject steals a reference only on SUCCESS, so a
+    // failed add left the PyType_FromSpecWithBases reference owned by nobody.
+    // PyModule_AddObjectRef never steals: the module takes its own reference
+    // on success, and we release ours on both paths via py_decref.
     inline for (dynamic_talyn_modules_names, dynamic_talyn_types_ptrs) |name, obj| {
-        if (python_c.PyModule_AddObject(module, name, @as(*python_c.PyObject, @ptrCast(obj.*))) < 0) {
+        const type_obj: *python_c.PyObject = @ptrCast(obj.*);
+        const added = python_c.PyModule_AddObjectRef(module, name, type_obj);
+        // A heap type's deallocation can run Python code and replace the
+        // error raised by AddObjectRef, so save/restore it around py_decref
+        // (BUG-346 ownership discipline: SetRaisedException steals `raised`).
+        const raised = python_c.PyErr_GetRaisedException();
+        python_c.py_decref(type_obj);
+        if (added < 0) {
+            if (raised) |exc| python_c.PyErr_SetRaisedException(exc);
             return -1;
         }
     }
 
+    // Static PyTypeObjects are immortal; no new reference was created for
+    // these slots, so the non-stealing AddObjectRef needs no release here.
     inline for (static_talyn_modules_name, static_talyn_types) |name, obj| {
-        if (python_c.PyModule_AddObject(module, name, @as(*python_c.PyObject, @ptrCast(obj))) < 0) {
+        if (python_c.PyModule_AddObjectRef(module, name, @as(*python_c.PyObject, @ptrCast(obj))) < 0) {
             return -1;
         }
     }

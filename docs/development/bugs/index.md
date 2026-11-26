@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 433 |
-| Open | 4 |
+| Fixed | 434 |
+| Open | 3 |
 | False Positive | 14 |
 | **Total** | **451** |
 
@@ -486,6 +486,6 @@ Sorted by bug number. See individual bug files for details.
 | [448](448.md) | BTree `replace()` shares BUG-422's swallow (`insert_in_node(...) catch return null`) | Medium | Fixed |
 | [449](449.md) | `import talyn` fails outright on Python 3.13/3.13t (`_py_all_tasks` is 3.14+) | High | Fixed |
 | [450](450.md) | `enter_or_leave_task` double-syncs the shared 3.13 current-task registry | High | Fixed |
-| [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Open |
+| [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Fixed |
 | [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | Open |
 

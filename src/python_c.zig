@@ -183,6 +183,7 @@ pub const PyImport_ImportModule = _c.PyImport_ImportModule;
 
 pub const PyModule_Create = _c.PyModule_Create;
 pub const PyModule_AddObject = _c.PyModule_AddObject;
+pub const PyModule_AddObjectRef = _c.PyModule_AddObjectRef;
 pub const PyModuleDef_Init = _c.PyModuleDef_Init;
 pub const Py_mod_exec = _c.Py_mod_exec;
 pub const Py_mod_gil = _c.Py_mod_gil;
