@@ -21,6 +21,7 @@ const stale_cancel_bulk = @import("rules/stale_cancel_bulk.zig");
 const clear_before_python = @import("rules/clear_before_python.zig");
 const timer_io_mixing = @import("rules/timer_io_mixing.zig");
 const no_builtin_mode_in_src = @import("rules/no_builtin_mode_in_src.zig");
+const no_merge_artifacts = @import("rules/no_merge_artifacts.zig");
 
 fn parseAst(gpa: std.mem.Allocator, source: [:0]const u8) !std.zig.Ast {
     if (@hasDecl(std.zig.Ast, "ParseOptions")) {
@@ -60,11 +61,16 @@ pub fn main(init: std.process.Init) !void {
 
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file) continue;
+
+            const full_path = try std.fmt.allocPrint(arena, "src/{s}", .{entry.path});
+
+            // BUG-452: *.orig / *.rej are not compiled but pollute recursive
+            // grep/AST audits of src/ with superseded implementations.
+            try no_merge_artifacts.check(full_path, arena, &diagnostics);
+
             if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
             total_zig_files += 1;
-
-            const full_path = try std.fmt.allocPrint(arena, "src/{s}", .{entry.path});
 
             const content = try src_dir.readFileAlloc(io, entry.path, gpa, .limited(10 * 1024 * 1024));
             defer gpa.free(content);

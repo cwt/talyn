@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 434 |
-| Open | 3 |
+| Fixed | 435 |
+| Open | 2 |
 | False Positive | 14 |
 | **Total** | **451** |
 
@@ -487,5 +487,5 @@ Sorted by bug number. See individual bug files for details.
 | [449](449.md) | `import talyn` fails outright on Python 3.13/3.13t (`_py_all_tasks` is 3.14+) | High | Fixed |
 | [450](450.md) | `enter_or_leave_task` double-syncs the shared 3.13 current-task registry | High | Fixed |
 | [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Fixed |
-| [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | Open |
+| [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | Fixed |
 

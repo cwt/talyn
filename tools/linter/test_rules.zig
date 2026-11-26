@@ -20,6 +20,7 @@ const clear_before_python = @import("rules/clear_before_python.zig");
 const timer_io_mixing = @import("rules/timer_io_mixing.zig");
 const no_builtin_mode_in_src = @import("rules/no_builtin_mode_in_src.zig");
 const sqe_pointer_lifetime = @import("rules/sqe_pointer_lifetime.zig");
+const no_merge_artifacts = @import("rules/no_merge_artifacts.zig");
 
 fn checkSnippet(
     gpa: std.mem.Allocator,
@@ -392,4 +393,26 @@ test "TALYN-015: sqe pointer lifetime" {
         \\}
     , sqe_pointer_lifetime.check);
     try std.testing.expectEqual(@as(usize, 0), diags_ok);
+}
+
+test "TALYN-020: no merge artifacts under src/" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer diags.deinit(arena);
+
+    try no_merge_artifacts.check("src/task/callbacks.zig.orig", arena, &diags);
+    try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+
+    try no_merge_artifacts.check("src/loop/python/main.zig.rej", arena, &diags);
+    try std.testing.expectEqual(@as(usize, 2), diags.items.len);
+
+    diags.clearRetainingCapacity();
+    try no_merge_artifacts.check("src/task/callbacks.zig", arena, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.items.len);
+
+    try no_merge_artifacts.check("docs/historical/superseded-src/callbacks.zig.orig", arena, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.items.len);
 }
