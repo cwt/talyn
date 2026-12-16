@@ -202,11 +202,24 @@ inline fn z_loop_create_unix_server(self: *LoopObject, args: []?PyObject, knames
     const py_path = args[1].?;
     var py_backlog: ?PyObject = null;
     var py_ssl: ?PyObject = null;
-    try python_c.parse_vector_call_kwargs(knames, args.ptr + args.len, &.{ "backlog", "ssl" }, &.{ &py_backlog, &py_ssl });
+    var py_start_serving: ?PyObject = null;
+    try python_c.parse_vector_call_kwargs(
+        knames,
+        args.ptr + args.len,
+        &.{ "backlog", "ssl", "start_serving" },
+        &.{ &py_backlog, &py_ssl, &py_start_serving },
+    );
     defer {
         python_c.py_xdecref(py_backlog);
         python_c.py_xdecref(py_ssl);
+        python_c.py_xdecref(py_start_serving);
     }
+
+    const do_start_serving: bool = if (py_start_serving) |ss| blk: {
+        const rc = python_c.PyObject_IsTrue(ss);
+        if (rc < 0) return error.PythonError;
+        break :blk (rc == 1);
+    } else true;
 
     if (python_c.PyCallable_Check(protocol_factory) <= 0) {
         python_c.raise_python_type_error("protocol_factory must be callable");
@@ -268,11 +281,13 @@ inline fn z_loop_create_unix_server(self: *LoopObject, args: []?PyObject, knames
     owns_fd = false;
     errdefer python_c.py_decref(server);
 
-    StreamServer.start_serving(@ptrCast(server)) catch |err| {
-        python_c.py_decref(server);
-        try set_future_exception(err, fut);
-        return fut;
-    };
+    if (do_start_serving) {
+        StreamServer.start_serving(@ptrCast(server)) catch |err| {
+            python_c.py_decref(server);
+            try set_future_exception(err, fut);
+            return fut;
+        };
+    }
 
     const future_data = utils.get_data_ptr(Future, fut);
     try Future.Python.Result.future_fast_set_result(future_data, server);

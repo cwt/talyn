@@ -22,6 +22,10 @@ pub const StreamServerObject = extern struct {
     backlog: c_int,
     blocking_task_id: usize,
     closed: bool,
+    // BUG-483: Explicit serving state so StreamServer created with
+    // start_serving=False reports is_serving() == False until start_serving()
+    // arms the accept loop.
+    serving: bool = false,
     // BUG-33: When the kernel returns EMFILE/ENFILE ("too many open files")
     // from accept4, the accept callback must NOT re-enqueue immediately or the
     // server will spin at 100% CPU. The flag is set to true on the fatal error
@@ -33,6 +37,7 @@ pub const StreamServerObject = extern struct {
 
     pub fn deinit(self: *StreamServerObject) void {
         self.closed = true;
+        self.serving = false;
         python_c.py_xdecref(self.loop);
         self.loop = null;
         python_c.py_xdecref(self.protocol_factory);
@@ -107,6 +112,7 @@ fn streamserver_new(@"type": ?*python_c.PyTypeObject, _: ?PyObject, _: ?PyObject
     instance.backlog = 0;
     instance.blocking_task_id = 0;
     instance.closed = true;
+    instance.serving = false;
     instance.accept_paused = false;
     instance.server_ref = null;
     return @ptrCast(instance);
@@ -148,6 +154,7 @@ fn z_streamserver_init(self: *StreamServerObject, py_loop: ?PyObject, py_protoco
     self.backlog = backlog;
     self.blocking_task_id = 0;
     self.closed = false;
+    self.serving = false;
     // BUG-33: Initialize pause flag explicitly. Default in struct definition is
     // only applied by struct literals, not by field-by-field assignment.
     self.accept_paused = false;
@@ -171,7 +178,7 @@ fn streamserver_init(self: ?*StreamServerObject, args: ?PyObject, kwargs: ?PyObj
     kwlist[4] = @constCast("backlog\x00");
     kwlist[5] = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "OOOO|O\x00", @ptrCast(&kwlist), &py_loop, &py_protocol_factory, &py_server_fd, &py_family, &py_backlog) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "OOOO|O\x00", @ptrCast(&kwlist), &py_loop, &py_protocol_factory, &py_server_fd, &py_family, &py_backlog) == 0) {
         return -1;
     }
 
@@ -377,6 +384,7 @@ fn accept_retry_callback(data: *const CallbackManager.CallbackData) !void {
 pub fn z_close_server(self: *StreamServerObject) !void {
     if (self.closed) return;
     self.closed = true;
+    self.serving = false;
 
     const blocking_task_id = self.blocking_task_id;
     if (blocking_task_id > 0) {
@@ -400,7 +408,22 @@ fn streamserver_close(self: ?*StreamServerObject, _: ?PyObject) callconv(.c) ?Py
 }
 
 fn streamserver_is_serving(self: ?*StreamServerObject, _: ?PyObject) callconv(.c) ?PyObject {
-    return python_c.PyBool_FromLong(@intFromBool(!self.?.closed and self.?.server_fd >= 0));
+    const instance = self.?;
+    return python_c.PyBool_FromLong(@intFromBool(instance.serving and !instance.closed and !instance.accept_paused and instance.server_fd >= 0));
+}
+
+fn streamserver_start_serving(self: ?*StreamServerObject, _: ?PyObject) callconv(.c) ?PyObject {
+    const instance = self.?;
+    if (instance.closed or instance.server_fd < 0) {
+        return python_c.get_py_none();
+    }
+    if (instance.serving and !instance.accept_paused and instance.blocking_task_id > 0) {
+        return python_c.get_py_none();
+    }
+    start_serving(instance) catch |err| {
+        return utils.handle_zig_function_error(err, null);
+    };
+    return python_c.get_py_none();
 }
 
 fn streamserver_get_loop(self: ?*StreamServerObject, _: ?PyObject) callconv(.c) ?PyObject {
@@ -462,6 +485,12 @@ const PythonStreamServerMethods: []const python_c.PyMethodDef = &[_]python_c.PyM
         .ml_flags = python_c.METH_NOARGS,
     },
     python_c.PyMethodDef{
+        .ml_name = "start_serving\x00",
+        .ml_meth = @ptrCast(&streamserver_start_serving),
+        .ml_doc = "Start accepting connections.\x00",
+        .ml_flags = python_c.METH_NOARGS,
+    },
+    python_c.PyMethodDef{
         .ml_name = "get_loop\x00",
         .ml_meth = @ptrCast(&streamserver_get_loop),
         .ml_doc = "Return the event loop.\x00",
@@ -515,9 +544,13 @@ pub fn create_type() !void {
 pub fn start_serving(server: *StreamServerObject) !void {
     // BUG-33: Clear the pause flag when (re)starting serving so a previously
     // paused server (e.g., from EMFILE/ENFILE) can resume accepting.
+    // BUG-483: Arm accept idempotently and mark serving=true only once armed.
     server.accept_paused = false;
     if (server.loop != null and !server.closed and server.server_fd >= 0) {
-        try enqueue_accept(server);
+        if (server.blocking_task_id == 0) {
+            try enqueue_accept(server);
+        }
+        server.serving = true;
     }
 }
 

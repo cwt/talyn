@@ -18,6 +18,7 @@ class Server:
         self._loop = loop
         self._servers = servers
         self._serving = start_serving
+        self._serving_forever_fut: asyncio.Future[None] | None = None
         self._active_count = 0
         self._clients: set[Any] = set()
         self._waiters: list[asyncio.Future[None]] = []
@@ -40,7 +41,10 @@ class Server:
         self._active_count -= 1
         if transport is not None:
             self._clients.discard(transport)
-        if self._active_count <= 0 and (self._servers is None or not self.is_serving()):
+        # BUG-483: Only wake wait_closed() waiters once close() has actually
+        # closed the server (_servers is None), not merely because a
+        # start_serving=False server is not yet serving.
+        if self._active_count <= 0 and self._servers is None:
             self._wakeup()
 
     def close_clients(self) -> None:
@@ -71,6 +75,14 @@ class Server:
         self._servers = None
         for srv in servers:
             srv.close()
+        # BUG-483: Cancel an in-flight serve_forever() waiter so close()
+        # unblocks serve_forever() instead of hanging indefinitely.
+        if (
+            self._serving_forever_fut is not None
+            and not self._serving_forever_fut.done()
+        ):
+            self._serving_forever_fut.cancel()
+            self._serving_forever_fut = None
         if self._active_count <= 0:
             self._wakeup()
 
@@ -82,24 +94,44 @@ class Server:
             return
         waiter: asyncio.Future[None] = self._loop.create_future()
         self._waiters.append(waiter)
-        await waiter
+        try:
+            await waiter
+        finally:
+            if waiter.cancelled() and waiter in self._waiters:
+                self._waiters.remove(waiter)
 
-    async def start_serving(self) -> None:
-        if self._servers is None:
+    def _start_serving(self) -> None:
+        if self._serving or self._servers is None:
             return
         self._serving = True
         for srv in self._servers:
             if hasattr(srv, "start_serving"):
                 srv.start_serving()
 
+    async def start_serving(self) -> None:
+        self._start_serving()
+        await asyncio.sleep(0)
+
     async def serve_forever(self) -> None:
+        if self._serving_forever_fut is not None:
+            raise RuntimeError(
+                f"server {self!r} is already being awaited on serve_forever()"
+            )
         if self._servers is None:
-            return
+            raise RuntimeError(f"server {self!r} is closed")
+        self._start_serving()
+        self._serving_forever_fut = self._loop.create_future()
         try:
-            await self._loop.create_future()
+            await self._serving_forever_fut
         except asyncio.CancelledError:
-            self.close()
-            raise
+            try:
+                self.close()
+                self.close_clients()
+                await self.wait_closed()
+            finally:
+                raise
+        finally:
+            self._serving_forever_fut = None
 
     def get_loop(self) -> asyncio.AbstractEventLoop:
         return self._loop

@@ -25,6 +25,7 @@ const ServerCreationData = struct {
     py_backlog: ?PyObject = null,
     py_reuse_address: ?PyObject = null,
     py_reuse_port: ?PyObject = null,
+    py_start_serving: ?PyObject = null,
     py_dns_timeout: ?PyObject = null,
     protocol_factory: ?PyObject = null,
     future: ?*FutureObject = null,
@@ -131,8 +132,8 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
     try python_c.parse_vector_call_kwargs(
         knames,
         args.ptr + args.len,
-        &.{ "family\x00", "flags\x00", "sock\x00", "backlog\x00", "reuse_address\x00", "reuse_port\x00", "dns_timeout\x00" },
-        &.{ &creation_data.py_family, &creation_data.py_flags, &creation_data.py_sock, &creation_data.py_backlog, &creation_data.py_reuse_address, &creation_data.py_reuse_port, &creation_data.py_dns_timeout },
+        &.{ "family\x00", "flags\x00", "sock\x00", "backlog\x00", "reuse_address\x00", "reuse_port\x00", "start_serving\x00", "dns_timeout\x00" },
+        &.{ &creation_data.py_family, &creation_data.py_flags, &creation_data.py_sock, &creation_data.py_backlog, &creation_data.py_reuse_address, &creation_data.py_reuse_port, &creation_data.py_start_serving, &creation_data.py_dns_timeout },
     );
 
     // Only set host/port if sock is not provided
@@ -285,7 +286,7 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
         };
         try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
-        python_c.deinitialize_object_fields(creation_data_ptr, &.{ "future", "protocol_factory", "loop", "python_payload" });
+        python_c.deinitialize_object_fields(creation_data_ptr, &.{ "future", "protocol_factory", "loop", "py_start_serving", "python_payload" });
         return fut;
     }
 
@@ -503,6 +504,12 @@ fn z_create_server_socket(server_data: *ServerSocketData) !void {
         break :blk (rc == 1);
     } else false;
 
+    const do_start_serving: bool = if (creation_data.py_start_serving) |ss| blk: {
+        const rc = python_c.PyObject_IsTrue(ss);
+        if (rc < 0) return error.PythonError;
+        break :blk (rc == 1);
+    } else true;
+
     const servers_list = python_c.PyList_New(0) orelse return error.PythonError;
     errdefer {
         const size = python_c.PyList_Size(servers_list);
@@ -608,11 +615,13 @@ fn z_create_server_socket(server_data: *ServerSocketData) !void {
 
         const server_ptr: *StreamServer.StreamServerObject = @ptrCast(server);
 
-        StreamServer.start_serving(server_ptr) catch |err| {
-            python_c.py_decref(server);
-            last_err = err;
-            continue;
-        };
+        if (do_start_serving) {
+            StreamServer.start_serving(server_ptr) catch |err| {
+                python_c.py_decref(server);
+                last_err = err;
+                continue;
+            };
+        }
 
         if (python_c.PyList_Append(servers_list, server) != 0) return error.PythonError;
         python_c.py_decref(server);

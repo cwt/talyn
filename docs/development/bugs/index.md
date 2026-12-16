@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 464 |
-| Open | 19 |
+| Fixed | 465 |
+| Open | 18 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -518,7 +518,7 @@ Sorted by bug number. See individual bug files for details.
 | [480](480.md) | `parse_vector_call_kwargs` overwrites prefilled slots without releasing | Medium | Fixed |
 | [481](481.md) | `ensure_fd_limit` lowers inherited soft RLIMIT_NOFILE to 8256 | Medium | Fixed |
 | [482](482.md) | Subprocess pipe transports lifecycle/flow-control defects | High | Fixed |
-| [483](483.md) | `start_serving=False` ignored and `Server.serve_forever`/close lifecycle hangs | Medium | Open |
+| [483](483.md) | `start_serving=False` ignored and `Server.serve_forever`/close lifecycle hangs | Medium | Fixed |
 | [484](484.md) | `talyn_module_exec` errdefers dead in `c_int` function | Medium | Open |
 | [485](485.md) | `py_decref_and_set_null` decrefs before clearing pointer | Medium | Open |
 | [486](486.md) | Future done callback slice invalidated by reentrant `Future.__init__` | Critical | Fixed |

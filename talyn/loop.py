@@ -1308,6 +1308,7 @@ class Loop(_Loop):
             host,
             port,
             backlog=backlog,
+            start_serving=start_serving,
             **kwargs,
         )
         return Server(self, srvs, start_serving=start_serving)
@@ -1498,6 +1499,7 @@ class Loop(_Loop):
             host,
             port,
             backlog=backlog,
+            start_serving=start_serving,
             **kwargs,
         )
         return Server(self, srvs, start_serving=start_serving)
@@ -1809,6 +1811,7 @@ class Loop(_Loop):
             protocol_factory,
             path,
             backlog=backlog,
+            start_serving=start_serving,
         )
         # Server.__init__ installs the weakref server wrapper (BUG-376).
         return Server(self, [srv], start_serving=start_serving)
@@ -1949,6 +1952,7 @@ class Loop(_Loop):
             SSP,
             path,
             backlog=backlog,
+            start_serving=start_serving,
         )
         # Server.__init__ installs the weakref server wrapper (BUG-376).
         return Server(self, [srv], start_serving=start_serving)
