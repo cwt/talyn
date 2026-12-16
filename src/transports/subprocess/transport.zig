@@ -32,6 +32,22 @@ inline fn close_pidfd(transport: *SubprocessTransportObject) void {
     }
 }
 
+fn subprocess_new(@"type": ?*python_c.PyTypeObject, _: ?PyObject, _: ?PyObject) callconv(.c) ?PyObject {
+    const instance: *SubprocessTransportObject = @ptrCast(@"type".?.tp_alloc.?(@"type".?, 0) orelse return null);
+    // BUG-455: tp_alloc zero-fills the struct, which would leave pidfd = 0
+    // (stdin), pid = 0 (process group), and closed = false. Initialize safe
+    // sentinels immediately.
+    instance.loop = null;
+    instance.protocol = null;
+    instance.popen = null;
+    instance.pid = -1;
+    instance.returncode = null;
+    instance.pidfd_task_id = 0;
+    instance.pidfd = -1;
+    instance.closed = true;
+    return @ptrCast(instance);
+}
+
 fn subprocess_dealloc(self: ?*SubprocessTransportObject) callconv(.c) void {
     const instance = self.?;
     python_c.PyObject_GC_UnTrack(@ptrCast(instance));
@@ -123,6 +139,9 @@ fn subprocess_get_returncode(self: ?*SubprocessTransportObject, _: ?PyObject) ca
 
 fn subprocess_kill(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
+    if (instance.pid <= 0) {
+        return utils.handle_zig_function_error(error.ProcessNotFound, null);
+    }
     std.posix.kill(instance.pid, std.posix.SIG.KILL) catch |err| {
         return utils.handle_zig_function_error(err, null);
     };
@@ -131,6 +150,9 @@ fn subprocess_kill(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c)
 
 fn subprocess_terminate(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
+    if (instance.pid <= 0) {
+        return utils.handle_zig_function_error(error.ProcessNotFound, null);
+    }
     std.posix.kill(instance.pid, std.posix.SIG.TERM) catch |err| {
         return utils.handle_zig_function_error(err, null);
     };
@@ -144,6 +166,9 @@ fn subprocess_send_signal(self: ?*SubprocessTransportObject, arg: ?PyObject) cal
     if (sig_val <= 0 or sig_val > 64) {
         python_c.raise_python_value_error("Invalid signal\x00");
         return null;
+    }
+    if (instance.pid <= 0) {
+        return utils.handle_zig_function_error(error.ProcessNotFound, null);
     }
     const sig = sig_val;
     const sig_enum = std.enums.fromInt(std.os.linux.SIG, @as(@typeInfo(std.os.linux.SIG).@"enum".tag_type, @intCast(sig))) orelse {
@@ -242,7 +267,7 @@ const SubprocessMethods: []const python_c.PyMethodDef = &[_]python_c.PyMethodDef
 const Py_tp_getset: c_int = 73;
 
 const SubprocessSlots: []const python_c.PyType_Slot = &[_]python_c.PyType_Slot{
-    .{ .slot = python_c.Py_tp_new, .pfunc = @ptrCast(@constCast(&python_c.PyType_GenericNew)) },
+    .{ .slot = python_c.Py_tp_new, .pfunc = @ptrCast(@constCast(&subprocess_new)) },
     .{ .slot = python_c.Py_tp_dealloc, .pfunc = @ptrCast(@constCast(&subprocess_dealloc)) },
     .{ .slot = python_c.Py_tp_traverse, .pfunc = @ptrCast(@constCast(&subprocess_traverse)) },
     .{ .slot = python_c.Py_tp_clear, .pfunc = @ptrCast(@constCast(&subprocess_clear)) },

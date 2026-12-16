@@ -95,7 +95,28 @@ fn streamserver_clear(self: ?*StreamServerObject) callconv(.c) c_int {
     return 0;
 }
 
+fn streamserver_new(@"type": ?*python_c.PyTypeObject, _: ?PyObject, _: ?PyObject) callconv(.c) ?PyObject {
+    const instance: *StreamServerObject = @ptrCast(@"type".?.tp_alloc.?(@"type".?, 0) orelse return null);
+    // BUG-455: tp_alloc zero-fills the struct, which would leave server_fd = 0
+    // (stdin) and closed = false before __init__ runs. Initialize safe
+    // sentinels immediately so bare/failed construction never closes fd 0.
+    instance.loop = null;
+    instance.protocol_factory = null;
+    instance.server_fd = -1;
+    instance.family = 0;
+    instance.backlog = 0;
+    instance.blocking_task_id = 0;
+    instance.closed = true;
+    instance.accept_paused = false;
+    instance.server_ref = null;
+    return @ptrCast(instance);
+}
+
 fn z_streamserver_init(self: *StreamServerObject, py_loop: ?PyObject, py_protocol_factory: ?PyObject, py_server_fd: ?PyObject, py_family: ?PyObject, py_backlog: ?PyObject) !c_int {
+    if (self.loop != null or self.server_fd >= 0) {
+        python_c.raise_python_runtime_error("StreamServer is already initialized\x00");
+        return error.PythonError;
+    }
     if (python_c.PyCallable_Check(py_protocol_factory.?) <= 0) {
         python_c.raise_python_type_error("protocol_factory must be callable\x00");
         return error.PythonError;
@@ -357,10 +378,12 @@ pub fn z_close_server(self: *StreamServerObject) !void {
     if (self.closed) return;
     self.closed = true;
 
-    const loop_data = utils.get_data_ptr(Loop, @as(*Loop.Python.LoopObject, @ptrCast(self.loop.?)));
     const blocking_task_id = self.blocking_task_id;
     if (blocking_task_id > 0) {
-        _ = try loop_data.io.queue(.{ .CancelIO = blocking_task_id });
+        if (self.loop) |py_loop| {
+            const loop_data = utils.get_data_ptr(Loop, @as(*Loop.Python.LoopObject, @ptrCast(py_loop)));
+            _ = try loop_data.io.queue(.{ .CancelIO = blocking_task_id });
+        }
         self.blocking_task_id = 0;
     }
     if (self.server_fd >= 0) {
@@ -464,7 +487,7 @@ const PythonStreamServerSlots: []const python_c.PyType_Slot = &[_]python_c.PyTyp
     python_c.PyType_Slot{ .slot = python_c.Py_tp_traverse, .pfunc = @ptrCast(@constCast(&streamserver_traverse)) },
     python_c.PyType_Slot{ .slot = python_c.Py_tp_clear, .pfunc = @ptrCast(@constCast(&streamserver_clear)) },
     python_c.PyType_Slot{ .slot = python_c.Py_tp_init, .pfunc = @ptrCast(@constCast(&streamserver_init)) },
-    python_c.PyType_Slot{ .slot = python_c.Py_tp_new, .pfunc = @ptrCast(@constCast(&python_c.PyType_GenericNew)) },
+    python_c.PyType_Slot{ .slot = python_c.Py_tp_new, .pfunc = @ptrCast(@constCast(&streamserver_new)) },
     python_c.PyType_Slot{ .slot = python_c.Py_tp_methods, .pfunc = @constCast(PythonStreamServerMethods.ptr) },
     python_c.PyType_Slot{ .slot = python_c.Py_tp_doc, .pfunc = @constCast("Talyn stream server.\x00") },
     python_c.PyType_Slot{ .slot = 0, .pfunc = null },

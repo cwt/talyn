@@ -225,3 +225,49 @@ def test_repeated_handle_init_resets_safely() -> None:
         assert h.get_context() is not None
     finally:
         loop.close()
+
+
+def test_bug455_bare_streamserver_and_subprocess_transport_preserve_stdin() -> None:
+    """BUG-455: bare or failed construction of StreamServer / SubprocessTransport
+    must initialize fd/pid sentinels to -1 and never close stdin (fd 0) or signal pid 0."""
+    import subprocess
+
+    script = (
+        "import gc, os, signal\n"
+        "from talyn import talyn_zig\n"
+        "st_before = os.fstat(0)\n"
+        "try:\n"
+        "    talyn_zig.StreamServer()\n"
+        "except TypeError:\n"
+        "    pass\n"
+        "s = talyn_zig.StreamServer.__new__(talyn_zig.StreamServer)\n"
+        "assert s.is_serving() is False\n"
+        "s.close()\n"
+        "del s\n"
+        "t = talyn_zig.SubprocessTransport()\n"
+        "assert t.get_pid() == -1\n"
+        "t.close()\n"
+        "for fn in (t.kill, t.terminate):\n"
+        "    try:\n"
+        "        fn()\n"
+        "        raise AssertionError('expected error on bare SubprocessTransport')\n"
+        "    except RuntimeError:\n"
+        "        pass\n"
+        "try:\n"
+        "    t.send_signal(signal.SIGTERM)\n"
+        "    raise AssertionError('expected error on bare SubprocessTransport')\n"
+        "except RuntimeError:\n"
+        "    pass\n"
+        "del t\n"
+        "gc.collect()\n"
+        "st_after = os.fstat(0)\n"
+        "assert (st_before.st_dev, st_before.st_ino) == (st_after.st_dev, st_after.st_ino)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
