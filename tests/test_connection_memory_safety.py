@@ -394,3 +394,72 @@ def test_bug456_discarded_future_create_connection_no_uaf() -> None:
     an owned reference to fut across deinit() before calling set_future_exception."""
     result = _run_repro_in_subprocess(_DISCARDED_FUTURE_CREATE_CONN_UAF_SCRIPT)
     _assert_clean(result, "BUG-456 discarded-future create_connection UAF regression")
+
+
+def test_bug465_create_connection_pre_errdefer_errors_release_refs() -> None:
+    """BUG-465: errors before MultiConnectState.init in z_create_socket_connection
+    (invalid interleave, failing all_errors.__bool__) must deinit SocketConnectionData
+    and release protocol_factory/kwarg/future/loop references instead of leaking."""
+    import asyncio
+    import gc
+    import weakref
+
+    import talyn
+    from talyn import talyn_zig
+
+    class TrackedFactory:
+        def __call__(self):
+            return asyncio.Protocol()
+
+    class BadBool:
+        def __bool__(self):
+            raise RuntimeError("bad-bool")
+
+    loop = talyn.Loop()
+    try:
+        # 1. Invalid interleave=-1 via public loop.create_connection
+        f1 = TrackedFactory()
+        ref_f1 = weakref.ref(f1)
+
+        async def run_bad_interleave():
+            await loop.create_connection(f1, "127.0.0.1", 80, interleave=-1)
+
+        with pytest.raises(OverflowError):
+            loop.run_until_complete(run_bad_interleave())
+        del f1
+        gc.collect()
+        assert ref_f1() is None
+
+        # 2. Failing all_errors.__bool__ via native talyn_zig.Loop.create_connection
+        f2 = TrackedFactory()
+        bad_bool = BadBool()
+        ref_f2 = weakref.ref(f2)
+        ref_bb = weakref.ref(bad_bool)
+
+        fut = talyn_zig.Loop.create_connection(
+            loop, f2, "127.0.0.1", 80, all_errors=bad_bool
+        )
+        with pytest.raises(RuntimeError, match="bad-bool"):
+            loop.run_until_complete(fut)
+        del f2, bad_bool, fut
+        gc.collect()
+        assert ref_f2() is None
+        assert ref_bb() is None
+
+        # 3. Discarded future on invalid interleave (BUG-456 + BUG-465 together)
+        def quiet(_l, _c):
+            return None
+
+        loop.set_exception_handler(quiet)
+        f3 = TrackedFactory()
+        ref_f3 = weakref.ref(f3)
+        fut3 = talyn_zig.Loop.create_connection(
+            loop, f3, "127.0.0.1", 80, interleave=-1
+        )
+        del fut3, f3
+        loop.call_later(0.05, loop.stop)
+        loop.run_forever()
+        gc.collect()
+        assert ref_f3() is None
+    finally:
+        loop.close()

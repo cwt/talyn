@@ -132,6 +132,18 @@ fn schedule_remaining_connects_callback(data: *const CallbackManager.CallbackDat
 }
 
 fn z_create_socket_connection(data: *SocketConnectionData) !void {
+    // BUG-465: Register ownership cleanup at function entry before ANY fallible
+    // operation (missing address_list, invalid interleave, interleave OOM,
+    // all_errors conversion). Once `mcs` is created below, ownership transfers
+    // to `MultiConnectState` and this errdefer disarms, preventing both leaks
+    // on early failures and double-frees on post-handoff failures.
+    var mcs_owns_connection_data = false;
+    errdefer {
+        if (!mcs_owns_connection_data) {
+            data.deinit();
+        }
+    }
+
     const creation_data = data.creation_data;
     const address_list = data.address_list orelse {
         python_c.raise_python_runtime_error("No addresses to connect to");
@@ -163,20 +175,6 @@ fn z_create_socket_connection(data: *SocketConnectionData) !void {
         if (rc < 0) return error.PythonError;
         break :blk rc == 1;
     };
-
-    // `connection_data` (== `data`) is owned by `create_socket_connection` until we
-    // successfully build `mcs` below. The guard frees it on any error that occurs
-    // *before* that handoff; once `mcs` exists it owns `connection_data` and frees it
-    // in `MultiConnectState.deinit`. This prevents a double-free: an error after `mcs`
-    // creation used to be freed both by `mcs.deinit` and again by the caller's cleanup
-    // (BUG-118 exposed this by making the submit-error path propagate instead of
-    // swallowing it and returning null).
-    var mcs_owns_connection_data = false;
-    errdefer {
-        if (!mcs_owns_connection_data) {
-            data.deinit();
-        }
-    }
 
     const mcs = try MultiConnectState.init(allocator, data, all_errors);
     errdefer {
