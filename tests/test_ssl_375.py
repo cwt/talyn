@@ -666,3 +666,141 @@ def test_bug469_fatal_ssl_write_error_real_connection_notifies_protocol():
     finally:
         os.unlink(keyf.name)
         os.unlink(certf.name)
+
+
+def test_bug470_connect_accepted_socket_server_side_tls():
+    """BUG-470: connect_accepted_socket(..., ssl=server_ctx) must perform a
+    server-side TLS handshake, reject ssl=True with TypeError, handle ssl=False
+    as plaintext, and close sock if wrap_bio rejects a client-only context."""
+    import os
+    import socket
+    import subprocess
+    import tempfile
+
+    keyf = tempfile.NamedTemporaryFile(suffix=".key", delete=False)
+    certf = tempfile.NamedTemporaryFile(suffix=".crt", delete=False)
+    keyf.close()
+    certf.close()
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                keyf.name,
+                "-out",
+                certf.name,
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=certf.name, keyfile=keyf.name)
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        async def run():
+            loop = asyncio.get_running_loop()
+
+            # 1. Server-side TLS handshake with PROTOCOL_TLS_SERVER succeeds
+            #    and exchanges encrypted data bidirectionally.
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(4)
+            listener.setblocking(False)
+            host, port = listener.getsockname()[:2]
+            try:
+                server_got = loop.create_future()
+                client_got = loop.create_future()
+
+                class EchoServerProto(asyncio.Protocol):
+                    def __init__(self):
+                        self.transport = None
+
+                    def connection_made(self, transport):
+                        self.transport = transport
+
+                    def data_received(self, data):
+                        if not server_got.done():
+                            server_got.set_result(data)
+                        self.transport.write(b"ACK:" + data)
+
+                class ClientProto(asyncio.Protocol):
+                    def data_received(self, data):
+                        if not client_got.done():
+                            client_got.set_result(data)
+
+                async def accept_and_tls():
+                    conn, _ = await loop.sock_accept(listener)
+                    return await loop.connect_accepted_socket(
+                        EchoServerProto, conn, ssl=server_ctx
+                    )
+
+                accept_task = asyncio.create_task(accept_and_tls())
+                client_tr, _ = await loop.create_connection(
+                    ClientProto, host, port, ssl=client_ctx
+                )
+                server_tr, _ = await asyncio.wait_for(accept_task, timeout=3.0)
+                try:
+                    client_tr.write(b"hello-tls")
+                    assert await asyncio.wait_for(server_got, timeout=2.0) == b"hello-tls"
+                    assert await asyncio.wait_for(client_got, timeout=2.0) == b"ACK:hello-tls"
+                finally:
+                    client_tr.close()
+                    server_tr.close()
+
+                # 2. ssl=False is plaintext (no AttributeError)
+                s1, s2 = socket.socketpair()
+                s1.setblocking(False)
+                s2.setblocking(False)
+                try:
+                    tr_plain, _ = await loop.connect_accepted_socket(
+                        asyncio.Protocol, s1, ssl=False
+                    )
+                    tr_plain.close()
+                finally:
+                    s2.close()
+
+                # 3. ssl=True is rejected with TypeError on server side
+                s3, s4 = socket.socketpair()
+                s3.setblocking(False)
+                s4.setblocking(False)
+                try:
+                    with pytest.raises(TypeError):
+                        await loop.connect_accepted_socket(
+                            asyncio.Protocol, s3, ssl=True
+                        )
+                finally:
+                    s3.close()
+                    s4.close()
+
+                # 4. Client-only SSLContext fails with SSLError and closes sock
+                s5, s6 = socket.socketpair()
+                s5.setblocking(False)
+                s6.setblocking(False)
+                try:
+                    with pytest.raises(ssl.SSLError):
+                        await loop.connect_accepted_socket(
+                            asyncio.Protocol, s5, ssl=client_ctx
+                        )
+                    assert s5.fileno() == -1
+                finally:
+                    s5.close()
+                    s6.close()
+            finally:
+                listener.close()
+
+        talyn.run(run())
+    finally:
+        os.unlink(keyf.name)
+        os.unlink(certf.name)

@@ -644,7 +644,7 @@ class Loop(_Loop):
         all_errors: bool = False,
         dns_timeout: float | None = None,
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
-        if ssl is not None:
+        if ssl is not None and ssl is not False:
             return await self._create_ssl_connection(
                 protocol_factory,
                 host,
@@ -948,27 +948,46 @@ class Loop(_Loop):
         interleave: int | None,
         all_errors: bool,
         dns_timeout: float | None,
+        server_side: bool = False,
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
         self_loop = self
         import ssl as ssl_module
 
         sslcontext = ssl
-        sni = server_hostname or host
 
-        if sslcontext is True:
-            sslcontext = ssl_module.create_default_context()
-            if host:
-                sslcontext.check_hostname = True
-                sslcontext.verify_mode = ssl_module.CERT_REQUIRED
+        if server_side:
+            if not isinstance(sslcontext, ssl_module.SSLContext):
+                raise TypeError(
+                    f"ssl is expected to be an instance of ssl.SSLContext or None, "
+                    f"got {sslcontext!r}"
+                )
+            sni = None
+        else:
+            if sslcontext is True:
+                sslcontext = ssl_module.create_default_context()
+                if host:
+                    sslcontext.check_hostname = True
+                    sslcontext.verify_mode = ssl_module.CERT_REQUIRED
+            elif not isinstance(sslcontext, ssl_module.SSLContext):
+                raise TypeError(
+                    f"ssl is expected to be an instance of ssl.SSLContext, bool, or None, "
+                    f"got {sslcontext!r}"
+                )
+            sni = server_hostname or host
 
         incoming = ssl_module.MemoryBIO()
         outgoing = ssl_module.MemoryBIO()
-        sslobj = sslcontext.wrap_bio(
-            incoming,
-            outgoing,
-            server_side=False,
-            server_hostname=sni,
-        )
+        try:
+            sslobj = sslcontext.wrap_bio(
+                incoming,
+                outgoing,
+                server_side=server_side,
+                server_hostname=sni,
+            )
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
 
         waiter = self.create_future()
         app_protocol = protocol_factory()
@@ -1490,10 +1509,33 @@ class Loop(_Loop):
         ssl_handshake_timeout: float | None = None,
         ssl_shutdown_timeout: float | None = None,
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
+        # BUG-470: Accepted sockets perform a server-side TLS handshake
+        # (server_side=True, no SNI), reject ssl=True, and treat ssl=False
+        # as plaintext just like stdlib BaseEventLoop.connect_accepted_socket.
+        if ssl is not None and ssl is not False:
+            return await self._create_ssl_connection(
+                protocol_factory,
+                None,
+                None,
+                ssl=ssl,
+                family=0,
+                proto=0,
+                flags=0,
+                sock=sock,
+                local_addr=None,
+                server_hostname=None,
+                ssl_handshake_timeout=ssl_handshake_timeout,
+                ssl_shutdown_timeout=ssl_shutdown_timeout,
+                happy_eyeballs_delay=None,
+                interleave=None,
+                all_errors=False,
+                dns_timeout=None,
+                server_side=True,
+            )
         return await self.create_connection(
             protocol_factory,
             sock=sock,
-            ssl=ssl,
+            ssl=None,
             ssl_handshake_timeout=ssl_handshake_timeout,
             ssl_shutdown_timeout=ssl_shutdown_timeout,
         )
