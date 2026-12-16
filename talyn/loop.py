@@ -2162,14 +2162,16 @@ class Loop(_Loop):
                 signals EOF via pipe_connection_lost(fd, None).
                 """
 
-                def __init__(self, loop, fd, pipe_fd):
+                def __init__(self, loop, fd, pipe_fd, file_obj=None):
                     self._loop = loop
                     self._fd = fd
                     self._pipe_fd = pipe_fd
+                    self._file_obj = file_obj
                     self._protocol = None
                     self._closing = False
                     self._closed = False
                     self._eof = False
+                    self._paused = False
                     self._lost_notified = False
                     self._loop.add_reader(fd, self._on_readable)
 
@@ -2182,19 +2184,38 @@ class Loop(_Loop):
                 def is_closing(self):
                     return self._closing or self._closed
 
+                def is_reading(self):
+                    return not self._paused and not self._closed and not self._eof
+
                 def pause_reading(self):
+                    if self._closed or self._paused:
+                        return
+                    self._paused = True
                     try:
                         self._loop.remove_reader(self._fd)
                     except Exception:
                         logger.exception("ReadPipeTransport.pause_reading failed")
 
                 def resume_reading(self):
-                    if self._closed or self._eof:
+                    if self._closed or self._eof or not self._paused:
                         return
+                    self._paused = False
                     try:
                         self._loop.add_reader(self._fd, self._on_readable)
                     except Exception:
                         logger.exception("ReadPipeTransport.resume_reading failed")
+
+                def _close_file(self):
+                    if self._file_obj is not None and not getattr(
+                        self._file_obj, "closed", False
+                    ):
+                        try:
+                            self._file_obj.close()
+                        except Exception:
+                            logger.debug(
+                                "ReadPipeTransport: file close failed",
+                                exc_info=True,
+                            )
 
                 def _notify_connection_lost(self, exc):
                     if self._lost_notified:
@@ -2214,17 +2235,19 @@ class Loop(_Loop):
                         return
                     self._closing = True
                     self._closed = True
+                    self._paused = False
                     try:
                         self._loop.remove_reader(self._fd)
                     except Exception:
                         logger.exception("ReadPipeTransport.close failed")
+                    self._close_file()
                     if not self._loop.is_closed():
                         self._loop.call_soon(self._notify_connection_lost, None)
                     else:
                         self._notify_connection_lost(None)
 
                 def _on_readable(self):
-                    if self._eof or self._closed:
+                    if self._eof or self._closed or self._paused:
                         try:
                             self._loop.remove_reader(self._fd)
                         except Exception:
@@ -2238,15 +2261,27 @@ class Loop(_Loop):
 
                         data = _os.read(self._fd, 65536)
                     except BlockingIOError:
+                        if not self._paused and not self._closed and not self._eof:
+                            try:
+                                self._loop.add_reader(self._fd, self._on_readable)
+                            except Exception:
+                                logger.exception(
+                                    "ReadPipeTransport._on_readable: re-arm after BlockingIOError failed"
+                                )
+                        return
+                    except OSError as exc:
+                        # BUG-482: Propagate read OSError to pipe_connection_lost
+                        # instead of masquerading it as clean EOF.
+                        self._eof = True
                         try:
-                            self._loop.add_reader(self._fd, self._on_readable)
+                            self._loop.remove_reader(self._fd)
                         except Exception:
                             logger.exception(
-                                "ReadPipeTransport._on_readable: re-arm after BlockingIOError failed"
+                                "ReadPipeTransport._on_readable: remove_reader on OSError failed"
                             )
+                        self._close_file()
+                        self._notify_connection_lost(exc)
                         return
-                    except OSError:
-                        data = b""
                     if not data:
                         self._eof = True
                         try:
@@ -2255,6 +2290,7 @@ class Loop(_Loop):
                             logger.exception(
                                 "ReadPipeTransport._on_readable: remove_reader on EOF failed"
                             )
+                        self._close_file()
                         self._notify_connection_lost(None)
                         return
                     if proto is not None:
@@ -2264,14 +2300,15 @@ class Loop(_Loop):
                             logger.exception(
                                 "ReadPipeTransport._on_readable: pipe_data_received failed"
                             )
-                    # Re-arm: io_uring POLL_ADD is edge-triggered, so we
-                    # must re-register after each read to detect EOF.
-                    try:
-                        self._loop.add_reader(self._fd, self._on_readable)
-                    except Exception:
-                        logger.exception(
-                            "ReadPipeTransport._on_readable: re-arm after read failed"
-                        )
+                    # BUG-482: Only re-arm when not paused, closed, or at EOF
+                    # (pipe_data_received may have called pause_reading()).
+                    if not self._paused and not self._closed and not self._eof:
+                        try:
+                            self._loop.add_reader(self._fd, self._on_readable)
+                        except Exception:
+                            logger.exception(
+                                "ReadPipeTransport._on_readable: re-arm after read failed"
+                            )
 
             class _WritePipeTransport:
                 """Async write pipe transport backed by a Popen file fd.
@@ -2290,8 +2327,11 @@ class Loop(_Loop):
                     self._popen = popen_obj
                     self._protocol = None
                     self._buffer = bytearray()
+                    self._lock = threading.Lock()
+                    self._flush_lock = threading.Lock()
                     self._closing = False
                     self._closed = False
+                    self._eof_pending = False
                     self._lost_notified = False
 
                 def set_protocol(self, protocol):
@@ -2302,6 +2342,10 @@ class Loop(_Loop):
 
                 def is_closing(self):
                     return self._closing or self._closed
+
+                def get_write_buffer_size(self):
+                    with self._lock:
+                        return len(self._buffer)
 
                 def _notify_connection_lost(self, exc):
                     if self._lost_notified:
@@ -2316,34 +2360,96 @@ class Loop(_Loop):
                                 "WritePipeTransport: pipe_connection_lost failed"
                             )
 
-                def close(self):
+                def _close_stdin_and_notify(self, exc):
                     if self._closed:
                         return
                     self._closing = True
                     self._closed = True
                     try:
-                        self._popen.stdin.close()
+                        if (
+                            self._popen.stdin is not None
+                            and not self._popen.stdin.closed
+                        ):
+                            self._popen.stdin.close()
                     except Exception:
                         logger.exception("WritePipeTransport.close: stdin close failed")
                     if not self._loop.is_closed():
-                        self._loop.call_soon(self._notify_connection_lost, None)
+                        try:
+                            self._loop.call_soon_threadsafe(
+                                self._notify_connection_lost, exc
+                            )
+                        except RuntimeError:
+                            logger.debug(
+                                "WritePipeTransport: loop closed before notification",
+                                exc_info=True,
+                            )
                     else:
-                        self._notify_connection_lost(None)
+                        self._notify_connection_lost(exc)
+
+                def close(self):
+                    if self._closed:
+                        return
+                    self._closing = True
+                    with self._lock:
+                        self._buffer.clear()
+                        self._eof_pending = False
+                    self._close_stdin_and_notify(None)
 
                 def can_write_eof(self):
                     return True
 
-                def write(self, data):
-                    if self._closed:
+                def write_eof(self):
+                    # BUG-482: Implement write_eof() matching can_write_eof() == True.
+                    if self._closed or self._closing:
                         return
-                    self._buffer.extend(data)
+                    self._closing = True
+                    with self._lock:
+                        has_data = bool(self._buffer)
+                        if has_data:
+                            self._eof_pending = True
+                    if not has_data:
+                        self._close_stdin_and_notify(None)
+                        return
+                    if not self._loop.is_closed():
+                        def _flush_and_eof():
+                            try:
+                                self.flush()
+                            except OSError as exc:
+                                self._close_stdin_and_notify(exc)
+
+                        try:
+                            self._loop.run_in_executor(None, _flush_and_eof)
+                        except RuntimeError:
+                            self._close_stdin_and_notify(None)
+                    else:
+                        self._close_stdin_and_notify(None)
+
+                def write(self, data):
+                    if self._closed or self._closing:
+                        return
+                    with self._lock:
+                        self._buffer.extend(data)
 
                 def flush(self):
-                    if self._closed or not self._buffer:
-                        return
-                    self._popen.stdin.write(bytes(self._buffer))
-                    self._popen.stdin.flush()
-                    self._buffer.clear()
+                    # BUG-482: Synchronize snapshot/clear under _lock and loop
+                    # so data appended concurrently while write() blocks is
+                    # never lost.
+                    with self._flush_lock:
+                        should_close = False
+                        while True:
+                            with self._lock:
+                                if self._closed:
+                                    return
+                                if not self._buffer:
+                                    should_close = self._eof_pending
+                                    self._eof_pending = False
+                                    break
+                                chunk = bytes(self._buffer)
+                                self._buffer.clear()
+                            self._popen.stdin.write(chunk)
+                            self._popen.stdin.flush()
+                        if should_close:
+                            self._close_stdin_and_notify(None)
 
             class _TransportWrapper:
                 def __init__(self, transport, outer_protocol=None):
@@ -2375,9 +2481,19 @@ class Loop(_Loop):
                             outer_self, popen.stdin.fileno(), popen
                         )
                     elif fd == 1 and popen.stdout is not None:
-                        tr = _ReadPipeTransport(outer_self, popen.stdout.fileno(), fd)
+                        tr = _ReadPipeTransport(
+                            outer_self,
+                            popen.stdout.fileno(),
+                            fd,
+                            file_obj=popen.stdout,
+                        )
                     elif fd == 2 and popen.stderr is not None:
-                        tr = _ReadPipeTransport(outer_self, popen.stderr.fileno(), fd)
+                        tr = _ReadPipeTransport(
+                            outer_self,
+                            popen.stderr.fileno(),
+                            fd,
+                            file_obj=popen.stderr,
+                        )
                     else:
                         return None
                     if self._outer_protocol is not None:
@@ -2490,27 +2606,19 @@ class Loop(_Loop):
                             if isinstance(inner_tr, _WritePipeTransport):
 
                                 async def _patched_drain_helper():
-                                    if inner_tr._closed or not inner_tr._buffer:
+                                    # BUG-482: Use the loop's persistent default
+                                    # executor (via run_in_executor / wrap_future)
+                                    # instead of spawning a daemon thread per
+                                    # drain and signaling futures unguarded.
+                                    if (
+                                        inner_tr._closed
+                                        or inner_tr.get_write_buffer_size() == 0
+                                    ):
                                         return
                                     loop = inner_tr._loop
-                                    fut = loop.create_future()
-                                    import threading as _threading
-
-                                    def _do_flush():
-                                        try:
-                                            inner_tr.flush()
-                                            loop.call_soon_threadsafe(
-                                                fut.set_result, None
-                                            )
-                                        except BaseException as exc:
-                                            loop.call_soon_threadsafe(
-                                                fut.set_exception, exc
-                                            )
-
-                                    _threading.Thread(
-                                        target=_do_flush, daemon=True
-                                    ).start()
-                                    await fut
+                                    if loop.is_closed():
+                                        return
+                                    await loop.run_in_executor(None, inner_tr.flush)
 
                                 self._proto._drain_helper = _patched_drain_helper
                         else:
@@ -2541,7 +2649,10 @@ class Loop(_Loop):
                                 # a write pipe.
                                 if hasattr(file_obj, "read"):
                                     tr = _ReadPipeTransport(
-                                        outer_self, parent_fd, child_fd
+                                        outer_self,
+                                        parent_fd,
+                                        child_fd,
+                                        file_obj=file_obj,
                                     )
                                 else:
                                     tr = _WritePipeTransport(

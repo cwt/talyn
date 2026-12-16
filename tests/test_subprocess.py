@@ -361,3 +361,192 @@ def test_bug472_subprocess_transport_is_closing_and_close_notifies_waiters() -> 
         await asyncio.wait_for(proc.stdin.wait_closed(), timeout=3.0)
 
     talyn.run(main())
+
+
+def test_bug482_read_pipe_pause_reading_close_and_oserror() -> None:
+    """BUG-482: _ReadPipeTransport must stay paused across reads, close its
+    underlying Popen file on close(), and propagate OSError (not None) to
+    pipe_connection_lost."""
+    import os
+    import sys
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        # 1. pause_reading() during pipe_data_received must stop re-arming;
+        #    resume_reading() restarts delivery; close() closes popen.stdout.
+        chunks = []
+        first_chunk = loop.create_future()
+        eof_exc = loop.create_future()
+
+        class PausingProto(asyncio.SubprocessProtocol):
+            def __init__(self):
+                self.transport = None
+                self.paused_once = False
+
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def pipe_data_received(self, fd, data):
+                if fd == 1:
+                    chunks.append(data)
+                    if not self.paused_once:
+                        self.paused_once = True
+                        stdout_tr = self.transport.get_pipe_transport(1)
+                        stdout_tr.pause_reading()
+                        if not first_chunk.done():
+                            first_chunk.set_result(stdout_tr)
+
+            def pipe_connection_lost(self, fd, exc):
+                if fd == 1 and not eof_exc.done():
+                    eof_exc.set_result(exc)
+
+        transport, proto = await loop.subprocess_exec(
+            PausingProto,
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "for i in range(5):\n"
+            "    sys.stdout.buffer.write(f'chunk{i}\\n'.encode())\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    time.sleep(0.03)\n",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        # Note: grab the pipe transport actually driving reads (from
+        # _proto_pipe_transports or get_pipe_transport). Wait for first chunk.
+        stdout_tr = await asyncio.wait_for(first_chunk, timeout=3.0)
+        # Also pause the reader inside _proto_pipe_transports if distinct
+        # (BUG-473 tracks deduplicating those caches).
+        for tr in getattr(transport, "_proto_pipe_transports", ()):
+            if getattr(tr, "_pipe_fd", None) == 1:
+                tr.pause_reading()
+                stdout_tr = tr
+        assert stdout_tr.is_reading() is False
+        count_while_paused = len(chunks)
+        await asyncio.sleep(0.15)
+        assert len(chunks) == count_while_paused
+
+        stdout_tr.resume_reading()
+        assert stdout_tr.is_reading() is True
+        got_exc = await asyncio.wait_for(eof_exc, timeout=3.0)
+        assert got_exc is None
+        assert b"chunk4" in b"".join(chunks)
+        assert transport._popen.stdout.closed is True
+        transport.close()
+
+        # 2. OSError on os.read must deliver OSError (not None) to
+        #    pipe_connection_lost.
+        err_fut = loop.create_future()
+
+        class ErrProto(asyncio.SubprocessProtocol):
+            def pipe_connection_lost(self, fd, exc):
+                if fd == 1 and not err_fut.done():
+                    err_fut.set_result(exc)
+
+        tr2, _p2 = await loop.subprocess_exec(
+            ErrProto,
+            sys.executable,
+            "-c",
+            "import time; time.sleep(5)",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            read_tr = None
+            for t in getattr(tr2, "_proto_pipe_transports", ()):
+                if getattr(t, "_pipe_fd", None) == 1:
+                    read_tr = t
+                    break
+            assert read_tr is not None
+            # Close raw fd behind its back and trigger _on_readable -> EBADF OSError
+            os.close(read_tr._fd)
+            read_tr._on_readable()
+            exc = await asyncio.wait_for(err_fut, timeout=2.0)
+            assert isinstance(exc, OSError)
+        finally:
+            tr2.close()
+
+    talyn.run(main())
+
+
+def test_bug482_write_pipe_write_eof_concurrent_flush_and_drain() -> None:
+    """BUG-482: _WritePipeTransport must support write_eof(), preserve
+    concurrent writes appended while flush() is executing, and drain cleanly
+    via run_in_executor without spawning unbounded threads."""
+    import sys
+    import threading
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        # 1. write_eof() flushes buffered bytes, closes stdin, and notifies
+        #    wait_closed() without AttributeError.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stdout.buffer.flush()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin.can_write_eof() is True
+        proc.stdin.write(b"hello-via-write-eof")
+        proc.stdin.write_eof()
+        await asyncio.wait_for(proc.stdin.wait_closed(), timeout=3.0)
+        out = await asyncio.wait_for(proc.stdout.read(), timeout=3.0)
+        assert out == b"hello-via-write-eof"
+        assert await asyncio.wait_for(proc.wait(), timeout=3.0) == 0
+
+        # 2. Concurrent write() during blocking flush() must not lose bytes.
+        proc2 = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stdout.buffer.flush()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        write_tr = proc2.stdin._transport
+        orig_stdin = write_tr._popen.stdin
+        entered_write = threading.Event()
+        allow_finish = threading.Event()
+
+        class SlowStdinProxy:
+            def __init__(self, real):
+                self._real = real
+                self._first = True
+
+            def write(self, data):
+                if self._first:
+                    self._first = False
+                    entered_write.set()
+                    allow_finish.wait(timeout=2.0)
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def close(self):
+                return self._real.close()
+
+            @property
+            def closed(self):
+                return self._real.closed
+
+        write_tr._popen.stdin = SlowStdinProxy(orig_stdin)
+        write_tr.write(b"PART1_")
+        drain_task = asyncio.create_task(proc2.stdin.drain())
+        # Wait until worker thread is inside SlowStdinProxy.write(b"PART1_")
+        while not entered_write.is_set():
+            await asyncio.sleep(0.005)
+        # Append PART2_ concurrently while flush() is mid-write!
+        write_tr.write(b"PART2_")
+        allow_finish.set()
+        await asyncio.wait_for(drain_task, timeout=3.0)
+
+        proc2.stdin.write_eof()
+        await asyncio.wait_for(proc2.stdin.wait_closed(), timeout=3.0)
+        out2 = await asyncio.wait_for(proc2.stdout.read(), timeout=3.0)
+        assert out2 == b"PART1_PART2_"
+        assert await asyncio.wait_for(proc2.wait(), timeout=3.0) == 0
+
+    talyn.run(main())
