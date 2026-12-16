@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 439 |
-| Open | 44 |
+| Fixed | 440 |
+| Open | 43 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -521,7 +521,7 @@ Sorted by bug number. See individual bug files for details.
 | [483](483.md) | `start_serving=False` ignored and `Server.serve_forever`/close lifecycle hangs | Medium | Open |
 | [484](484.md) | `talyn_module_exec` errdefers dead in `c_int` function | Medium | Open |
 | [485](485.md) | `py_decref_and_set_null` decrefs before clearing pointer | Medium | Open |
-| [486](486.md) | Future done callback slice invalidated by reentrant `Future.__init__` | Critical | Open |
+| [486](486.md) | Future done callback slice invalidated by reentrant `Future.__init__` | Critical | Fixed |
 | [487](487.md) | `Future.add_done_callback` OOM leaks context/callback references | Low | Open |
 | [488](488.md) | `z_task_init` still decrefs borrowed `None` when `name=None` (BUG-295 live) | Low | Open |
 | [489](489.md) | TimerHandle re-initialization leaves cancelled state and old timer armed | Low | Open |

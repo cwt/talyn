@@ -93,3 +93,93 @@ def test_bug370_removed_callback_refs_released():
         "removed done-callback still referenced by the Future "
         "(cyan weakref alive): removal did not release its references"
     )
+
+
+def test_bug486_reentrant_future_init_heap_queue_no_uaf():
+    """BUG-486: reentrant fut.__init__(loop=loop) inside a done callback with
+    >=3 (heap-promoted) callbacks must not UAF or fire newly registered pending
+    callbacks prematurely."""
+    async def main():
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        order = []
+        new_fired = []
+
+        def new_cb(_f):
+            new_fired.append("new")
+
+        def cb0(f):
+            order.append("cb0")
+            f.__init__(loop=loop)
+            # Allocate some churn and register a fresh callback on the pending fut
+            _churn = [bytearray(256) for _ in range(32)]
+            del _churn
+            f.add_done_callback(new_cb)
+
+        def cb1(_f):
+            order.append("cb1")
+
+        def cb2(_f):
+            order.append("cb2")
+
+        fut.add_done_callback(cb0)
+        fut.add_done_callback(cb1)
+        fut.add_done_callback(cb2)
+        fut.set_result(123)
+        await asyncio.sleep(0)
+
+        assert order == ["cb0", "cb1", "cb2"]
+        assert not fut.done()
+        assert new_fired == []
+
+        fut.set_result(456)
+        await asyncio.sleep(0)
+        assert new_fired == ["new"]
+
+    talyn.run(main())
+
+
+def test_bug486_reentrant_future_init_inline_queue_and_exceptions():
+    """BUG-486: inline (2-callback) queue re-init must neither trigger UB nor
+    wipe exceptions collected from earlier callbacks."""
+    loop = talyn.Loop()
+    handled = []
+    new_fired = []
+
+    def handler(_loop, context):
+        handled.append(context.get("exception"))
+
+    loop.set_exception_handler(handler)
+
+    try:
+        fut = loop.create_future()
+
+        def new_cb(_f):
+            new_fired.append("new")
+
+        def cb0(_f):
+            raise ValueError("bug486-preserved")
+
+        def cb1(f):
+            f.__init__(loop=loop)
+            f.add_done_callback(new_cb)
+            f.add_done_callback(new_cb)
+
+        fut.add_done_callback(cb0)
+        fut.add_done_callback(cb1)
+        fut.set_result(1)
+
+        loop.call_soon(loop.stop)
+        loop.run_forever()
+
+        assert not fut.done()
+        assert new_fired == []
+        assert len(handled) == 1
+        exc = handled[0]
+        assert isinstance(exc, BaseExceptionGroup)
+        assert len(exc.exceptions) == 1
+        assert isinstance(exc.exceptions[0], ValueError)
+    finally:
+        loop.close()

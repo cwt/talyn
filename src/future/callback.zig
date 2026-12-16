@@ -158,14 +158,28 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
         return;
     }
 
-    var callbacks_items = future.callbacks_queue.itemsMut();
-    var exceptions_array = &future.exceptions_queue;
-    errdefer {
+    // BUG-486: Detach callbacks_queue into a local owned queue before invoking
+    // any Python callback, matching CPython's `future._callbacks = []`, and
+    // collect exceptions into a local queue. A reentrant `fut.__init__(loop)`
+    // or `future_clear()` inside a callback can no longer free or overwrite
+    // the iterated backing buffer, fire newly-added callbacks on a pending
+    // future, or wipe collected exceptions.
+    const allocator = future.loop.allocator;
+    var local_callbacks = future.callbacks_queue;
+    future.callbacks_queue = .empty;
+    defer {
+        release_callbacks_queue(&local_callbacks);
+        local_callbacks.deinit(allocator);
+    }
+
+    const callbacks_items = local_callbacks.itemsMut();
+    var exceptions_array: ExceptionsQueueData = .empty;
+    defer {
         for (exceptions_array.itemsMut()) |*exc| {
             python_c.py_xdecref(exc.*);
             exc.* = null;
         }
-        while (exceptions_array.itemsMut().len > 0) _ = exceptions_array.pop();
+        exceptions_array.deinit(allocator);
     }
 
     var ci: usize = 0;
@@ -184,7 +198,7 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
                     utils.handle_zig_function_error(err, {});
 
                     const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
-                    exceptions_array.append(future.loop.allocator, exc) catch |err2| {
+                    exceptions_array.append(allocator, exc) catch |err2| {
                         std.log.err("Failed to queue exception from Python callback: {s}", .{@errorName(err2)});
                         python_c.py_decref(exc);
                     };
@@ -195,7 +209,7 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
                     utils.handle_zig_function_error(err, {});
 
                     const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
-                    exceptions_array.append(future.loop.allocator, exc) catch |err2| {
+                    exceptions_array.append(allocator, exc) catch |err2| {
                         std.log.err("Failed to queue exception from Zig callback: {s}", .{@errorName(err2)});
                         python_c.py_decref(exc);
                     };
@@ -210,11 +224,13 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
         defer python_c.py_decref(exc_tuple);
 
         for (0.., exceptions_array.itemsMut()) |i, *exc| {
-            if (python_c.PyTuple_SetItem(exc_tuple, @intCast(i), exc.*) < 0) {
+            // PyTuple_SetItem steals the reference even on failure; detach
+            // before calling so defer never double-decrefs.
+            const item = exc.*;
+            exc.* = null;
+            if (python_c.PyTuple_SetItem(exc_tuple, @intCast(i), item) < 0) {
                 return error.PythonError;
             }
-
-            exc.* = null;
         }
 
         const exception_message = python_c.PyUnicode_FromString("Multiple exceptions occurred while executing future callbacks\x00") orelse return error.PythonError;
