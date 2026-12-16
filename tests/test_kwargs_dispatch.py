@@ -120,3 +120,52 @@ def test_datagram_transport_accepts_keywords():
             transport.close()
 
     talyn.run(main())
+
+
+def test_bug480_create_connection_duplicate_or_invalid_kwargs_no_refleak():
+    """BUG-480: Native create_connection must reject positional+keyword
+    duplicate host/port with TypeError and release prefilled host/port refs
+    on keyword-parsing errors (both duplicate and unknown kwargs)."""
+    import gc
+    import sys
+    import pytest
+    from talyn import talyn_zig
+
+    def make_proto():
+        return asyncio.Protocol()
+
+    loop = talyn.Loop()
+    try:
+        # Use freshly constructed non-interned strings/ints so refcounts are exact.
+        pos_host = "127.0.0." + str(1)
+        pos_port = 10000 + 80
+        kw_host = "127.0.0." + str(2)
+        kw_port = 10000 + 81
+
+        gc.collect()
+        rc_pos_host = sys.getrefcount(pos_host)
+        rc_pos_port = sys.getrefcount(pos_port)
+        rc_kw_host = sys.getrefcount(kw_host)
+        rc_kw_port = sys.getrefcount(kw_port)
+
+        for _ in range(25):
+            with pytest.raises(TypeError, match="multiple values"):
+                talyn_zig.Loop.create_connection(
+                    loop, make_proto, pos_host, pos_port, host=kw_host
+                )
+            with pytest.raises(TypeError, match="multiple values"):
+                talyn_zig.Loop.create_connection(
+                    loop, make_proto, pos_host, pos_port, port=kw_port
+                )
+            with pytest.raises(ValueError, match="Invalid keyword argument"):
+                talyn_zig.Loop.create_connection(
+                    loop, make_proto, pos_host, pos_port, nonexistent_kw=1
+                )
+
+        gc.collect()
+        assert sys.getrefcount(pos_host) == rc_pos_host
+        assert sys.getrefcount(pos_port) == rc_pos_port
+        assert sys.getrefcount(kw_host) == rc_kw_host
+        assert sys.getrefcount(kw_port) == rc_kw_port
+    finally:
+        loop.close()

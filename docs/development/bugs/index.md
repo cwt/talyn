@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 462 |
-| Open | 21 |
+| Fixed | 463 |
+| Open | 20 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -515,7 +515,7 @@ Sorted by bug number. See individual bug files for details.
 | [477](477.md) | DNS lookup OOM returns `null` without callback or exception | Medium | Fixed |
 | [478](478.md) | Cancelled `create_transport_and_set_future_result` leaves future pending | Low | Open |
 | [479](479.md) | `create_connection` kwargs family/proto/local_addr/flags never applied | Medium | Fixed |
-| [480](480.md) | `parse_vector_call_kwargs` overwrites prefilled slots without releasing | Medium | Open |
+| [480](480.md) | `parse_vector_call_kwargs` overwrites prefilled slots without releasing | Medium | Fixed |
 | [481](481.md) | `ensure_fd_limit` lowers inherited soft RLIMIT_NOFILE to 8256 | Medium | Open |
 | [482](482.md) | Subprocess pipe transports lifecycle/flow-control defects | High | Fixed |
 | [483](483.md) | `start_serving=False` ignored and `Server.serve_forever`/close lifecycle hangs | Medium | Open |

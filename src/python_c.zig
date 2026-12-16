@@ -530,8 +530,15 @@ pub inline fn parse_vector_call_kwargs(knames: ?*Python.PyObject, args_ptr: [*]?
         if (kwargs_len <= len) {
             loop: for (args, 0..) |arg, i| {
                 const key = Python.PyTuple_GetItem(kwargs, @intCast(i)) orelse return error.PythonError;
-                inline for (names, &_py_objects) |name, *obj| {
+                inline for (names, &_py_objects, 0..) |name, *obj, slot_idx| {
                     if (Python.PyUnicode_CompareWithASCIIString(key, @ptrCast(name)) == 0) {
+                        // BUG-480: Reject duplicate keyword or positional+keyword
+                        // collisions instead of silently overwriting a prefilled
+                        // owned reference without releasing it.
+                        if (obj.* != null or py_objects[slot_idx].* != null) {
+                            raise_keyword_type_error("got multiple values for argument '{s}'", key);
+                            return error.PythonError;
+                        }
                         obj.* = arg.?;
                         continue :loop;
                     }
@@ -802,6 +809,42 @@ test "BUG-349: parse_vector_call_kwargs still parses valid keyword tuples" {
     try std.testing.expect(slot_a == null);
     try std.testing.expect(slot_b == value);
     Python.py_decref(slot_b.?);
+    Python.PyErr_Clear();
+}
+
+test "BUG-480: parse_vector_call_kwargs rejects prefilled slot collision without leaking" {
+    if (Python._c.Py_IsInitialized() == 0) {
+        _ = Python._c.Py_Initialize();
+    }
+
+    const pos_val = Python.PyUnicode_FromString("pos-host\x00") orelse return error.PythonError;
+    defer Python.py_decref(pos_val);
+    const kw_val = Python.PyUnicode_FromString("kw-host\x00") orelse return error.PythonError;
+    defer Python.py_decref(kw_val);
+    const key_name = Python.PyUnicode_FromString("host\x00") orelse return error.PythonError;
+    defer Python.py_decref(key_name);
+    const knames = Python._c.PyTuple_Pack(1, key_name) orelse return error.PythonError;
+    defer Python.py_decref(knames);
+
+    var slot_host: ?*Python.PyObject = Python.py_newref(pos_val);
+    defer Python.py_xdecref(slot_host);
+    var slot_port: ?*Python.PyObject = null;
+    var args: [2]?*Python.PyObject = .{ kw_val, null };
+
+    const result = parse_vector_call_kwargs(
+        knames,
+        &args,
+        &.{ "host\x00", "port\x00" },
+        &.{ &slot_host, &slot_port },
+    );
+
+    try std.testing.expectError(error.PythonError, result);
+    // Must raise TypeError and leave the prefilled slot untouched so caller's
+    // errdefer/defer releases the exact original owned reference.
+    try std.testing.expect(Python.PyErr_Occurred() != null);
+    try std.testing.expect(Python._c.PyErr_ExceptionMatches(Python.PyExc_TypeError) != 0);
+    try std.testing.expect(slot_host == pos_val);
+    try std.testing.expect(slot_port == null);
     Python.PyErr_Clear();
 }
 
