@@ -46,6 +46,7 @@ class _SSLTransportWrapper:
         self._sslmod = ssl_module
         self._ssl_shutdown_timeout = shutdown_timeout
         self._closing = False
+        self._fatal_closed = False
         self._shutdown_timeout_handle = None
         self._loop = loop
         # For compatibility with stdlib: transport._ssl_protocol points to the SSL protocol
@@ -83,9 +84,7 @@ class _SSLTransportWrapper:
             self._ssp._write_wants_write = True
             self._write_buffer.append(view)
         except (self._sslmod.SSLError, self._sslmod.SSLSyscallError) as exc:
-            self._ssp._f()
-            if self._loop is not None and not self._loop.is_closed():
-                self._loop.call_soon(self._fatal_error, exc)
+            self._fatal_error(exc)
             return
         else:
             self._ssp._write_wants_read = False
@@ -114,9 +113,7 @@ class _SSLTransportWrapper:
                 self._write_buffer.appendleft(view)
                 break
             except (self._sslmod.SSLError, self._sslmod.SSLSyscallError) as exc:
-                self._ssp._f()
-                if self._loop is not None and not self._loop.is_closed():
-                    self._loop.call_soon(self._fatal_error, exc)
+                self._fatal_error(exc)
                 return
             self._ssp._write_wants_read = False
             self._ssp._write_wants_write = False
@@ -149,9 +146,38 @@ class _SSLTransportWrapper:
                         raise
 
     def _fatal_error(self, exc):
-        # Called via call_soon to break out of the current write context
-        # before re-raising the SSL error to the protocol.
-        raise exc
+        # BUG-469: Follow asyncio SSLProtocol fatal-error semantics: mark
+        # closing, drop buffered plaintext, cancel shutdown timers, report via
+        # call_exception_handler, and force-close the raw transport so the
+        # underlying fd closes and connection_lost(exc) is delivered once.
+        if self._fatal_closed:
+            return
+        self._fatal_closed = True
+        self._closing = True
+        self._write_buffer.clear()
+        if self._shutdown_timeout_handle is not None:
+            self._shutdown_timeout_handle.cancel()
+            self._shutdown_timeout_handle = None
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_exception_handler(
+                {
+                    "message": "Fatal error on SSL transport",
+                    "exception": exc,
+                    "transport": self,
+                    "protocol": getattr(self._ssp, "_ap", None),
+                }
+            )
+        force_close = getattr(self._raw_t, "_force_close", None)
+        if force_close is not None:
+            force_close(exc)
+        else:
+            abort = getattr(self._raw_t, "abort", None)
+            if abort is not None:
+                abort()
+            else:
+                close = getattr(self._raw_t, "close", None)
+                if close is not None:
+                    close()
 
     def close(self):
         if self._closing:
@@ -160,13 +186,21 @@ class _SSLTransportWrapper:
         self._start_shutdown()
 
     def _start_shutdown(self):
+        if self._fatal_closed:
+            return
         # First flush any buffered writes
         self._flush_write_buffer()
+        if self._fatal_closed:
+            return
 
         # If there's still buffered data, wait for it to be written
         if self._write_buffer:
             # The data will be flushed when the transport can write again
             # We'll retry shutdown after the buffer is empty
+            return
+
+        if self._ssp is None or getattr(self._ssp, "_sslobj", None) is None:
+            self._force_close()
             return
 
         try:
@@ -221,6 +255,8 @@ class _SSLTransportWrapper:
                 return self._raw_t.get_extra_info(name, default)
 
     def is_closing(self):
+        if self._closing:
+            return True
         return self._raw_t.is_closing()
 
     def can_write_eof(self):
@@ -234,6 +270,11 @@ class _SSLTransportWrapper:
         self._raw_t.write_eof()
 
     def abort(self):
+        self._closing = True
+        self._write_buffer.clear()
+        if self._shutdown_timeout_handle is not None:
+            self._shutdown_timeout_handle.cancel()
+            self._shutdown_timeout_handle = None
         self._raw_t.abort()
 
     def get_write_buffer_size(self):

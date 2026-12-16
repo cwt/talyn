@@ -508,3 +508,161 @@ def test_bug468_resume_writing_flushes_buffer_before_app_callback():
     finally:
         os.unlink(keyf.name)
         os.unlink(certf.name)
+
+
+def test_bug469_fatal_ssl_write_error_closes_and_cleans_up():
+    """BUG-469: fatal SSLError during write() or _flush_write_buffer() must
+    mark closing, clear buffered data, cancel shutdown timers, report via
+    call_exception_handler, and force-close the raw transport with exc."""
+    for via_flush in (False, True):
+        loop = talyn.Loop()
+        try:
+            handled = []
+
+            def exc_handler(_loop, context):
+                handled.append(context)
+
+            loop.set_exception_handler(exc_handler)
+
+            class FakeRaw:
+                def __init__(self):
+                    self.force_closed_with = []
+
+                def _force_close(self, exc):
+                    self.force_closed_with.append(exc)
+
+                def is_closing(self):
+                    return bool(self.force_closed_with)
+
+            err = ssl.SSLError("fatal write error")
+            ssp = _FakeSSP([err])
+            raw = FakeRaw()
+            wrapper = _SSLTransportWrapper(ssp, raw, ssl, loop=loop)
+
+            def noop():
+                pass
+
+            timer = loop.call_later(60.0, noop)
+            wrapper._shutdown_timeout_handle = timer
+
+            if via_flush:
+                wrapper._write_buffer.append(b"pending1")
+                wrapper._write_buffer.append(b"pending2")
+                wrapper._flush_write_buffer()
+            else:
+                wrapper.write(b"trigger")
+
+            assert wrapper.is_closing() is True
+            assert len(wrapper._write_buffer) == 0
+            assert timer.cancelled() is True
+            assert wrapper._shutdown_timeout_handle is None
+            assert raw.force_closed_with == [err]
+            assert ssp.flushed == 0
+            assert len(handled) == 1
+            assert handled[0]["exception"] is err
+        finally:
+            loop.close()
+
+
+def test_bug469_fatal_ssl_write_error_real_connection_notifies_protocol():
+    """BUG-469: fatal SSLError on a real TLS connection must force-close the
+    raw StreamTransport (closing peer) and deliver connection_lost(exc) once."""
+    import os
+    import subprocess
+    import tempfile
+
+    keyf = tempfile.NamedTemporaryFile(suffix=".key", delete=False)
+    certf = tempfile.NamedTemporaryFile(suffix=".crt", delete=False)
+    keyf.close()
+    certf.close()
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                keyf.name,
+                "-out",
+                certf.name,
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=certf.name, keyfile=keyf.name)
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            server_lost = loop.create_future()
+            client_lost_events = []
+            client_lost = loop.create_future()
+            handled = []
+
+            def exc_handler(_loop, ctx):
+                handled.append(ctx)
+
+            loop.set_exception_handler(exc_handler)
+
+            class ServerProto(asyncio.Protocol):
+                def connection_lost(self, exc):
+                    if not server_lost.done():
+                        server_lost.set_result(exc)
+
+            class ClientProto(asyncio.Protocol):
+                def connection_lost(self, exc):
+                    client_lost_events.append(exc)
+                    if not client_lost.done():
+                        client_lost.set_result(exc)
+
+            server = await loop.create_server(
+                ServerProto, "127.0.0.1", 0, ssl=server_ctx
+            )
+            host, port = server.sockets[0].getsockname()[:2]
+            try:
+                transport, _proto = await loop.create_connection(
+                    ClientProto, host, port, ssl=client_ctx
+                )
+                fatal_err = ssl.SSLError("simulated fatal SSL write error")
+
+                class FailingSSLObj:
+                    def __init__(self, real):
+                        self._real = real
+
+                    def write(self, data):
+                        raise fatal_err
+
+                    def __getattr__(self, name):
+                        return getattr(self._real, name)
+
+                transport._ssl_protocol._sslobj = FailingSSLObj(
+                    transport._ssl_protocol._sslobj
+                )
+                transport.write(b"boom")
+
+                assert transport.is_closing() is True
+                got_exc = await asyncio.wait_for(client_lost, timeout=2.0)
+                await asyncio.wait_for(server_lost, timeout=2.0)
+                await asyncio.sleep(0.05)
+
+                assert got_exc is fatal_err
+                assert client_lost_events == [fatal_err]
+                assert any(c.get("exception") is fatal_err for c in handled)
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        talyn.run(run())
+    finally:
+        os.unlink(keyf.name)
+        os.unlink(certf.name)

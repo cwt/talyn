@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 450 |
-| Open | 33 |
+| Fixed | 451 |
+| Open | 32 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -504,7 +504,7 @@ Sorted by bug number. See individual bug files for details.
 | [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Fixed |
 | [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Fixed |
 | [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Fixed |
-| [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Open |
+| [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Fixed |
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Open |
 | [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Open |
 | [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Open |
