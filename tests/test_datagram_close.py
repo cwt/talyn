@@ -188,3 +188,37 @@ def test_bug475_heap_datagram_transports_cleaned_on_and_after_loop_close():
     transports.clear()
     del loop
     gc.collect()
+
+
+def test_bug492_datagram_get_extra_info_honors_default_on_closed_fd():
+    """BUG-492: DatagramTransport.get_extra_info must honor caller default on
+    closed/unavailable socket/sockname (matching StreamTransport) and reject
+    duplicate positional + keyword default with TypeError."""
+    import pytest
+
+    sentinel = object()
+
+    class NoopDatagramProtocol(asyncio.DatagramProtocol):
+        pass
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        tr, _proto = await loop.create_datagram_endpoint(
+            NoopDatagramProtocol, local_addr=("127.0.0.1", 0)
+        )
+        # Duplicate positional + keyword default must raise TypeError.
+        with pytest.raises(TypeError, match="multiple values"):
+            tr.get_extra_info("sockname", "pos", default="kw")
+
+        assert tr.get_extra_info("sockname", sentinel) is not sentinel
+        tr.close()
+        await asyncio.sleep(0.05)
+
+        assert tr.get_extra_info("socket") is None
+        assert tr.get_extra_info("sockname") is None
+        assert tr.get_extra_info("socket", sentinel) is sentinel
+        assert tr.get_extra_info("sockname", sentinel) is sentinel
+        assert tr.get_extra_info("socket", default=sentinel) is sentinel
+        assert tr.get_extra_info("sockname", default=sentinel) is sentinel
+
+    talyn.run(main())

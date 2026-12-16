@@ -99,7 +99,7 @@ inline fn z_transport_get_extra_info(self: *StreamTransportObject, args: []?PyOb
     else if (args.len >= 2)
         args[1].?
     else
-        python_c.get_py_none();
+        python_c.get_py_none_without_incref();
 
     var info_name_length: python_c.Py_ssize_t = undefined;
     const name_ptr: [*]const u8 = python_c.PyUnicode_AsUTF8AndSize(info_name, &info_name_length) orelse return error.PythonError;
