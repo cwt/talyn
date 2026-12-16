@@ -2009,19 +2009,20 @@ class Loop(_Loop):
         import subprocess
 
         cmd = (program, *args)
-        # If the user passed a SubprocessProtocol (not SubprocessStreamProtocol)
-        # we need PIPE for stdout/stderr (and stdin) so we can dispatch
-        # pipe_data_received / pipe_connection_lost to the protocol.
-        # SubprocessStreamProtocol cases default to DEVNULL like CPython.
-        # Use a 1-element list as a mutable container so the wrapped
-        # factory below can consume the sample protocol.
-        sample_holder: list = [None]
-        try:
-            sample_holder[0] = protocol_factory()
-            _is_stream_protocol = hasattr(sample_holder[0], "stdin")
-        except Exception:
-            _is_stream_protocol = False
-        if _is_stream_protocol or sample_holder[0] is None:
+        # BUG-471: Validate and invoke protocol_factory exactly once BEFORE
+        # spawning Popen, propagating any factory error or invalid return
+        # without executing the child process.
+        if not callable(protocol_factory):
+            raise TypeError("protocol_factory must be callable")
+        user_protocol = protocol_factory()
+        if user_protocol is None:
+            raise AttributeError(
+                "'NoneType' object has no attribute 'connection_made'"
+            )
+        orig_cm = user_protocol.connection_made
+        orig_cl = getattr(user_protocol, "connection_lost", None)
+        _is_stream_protocol = hasattr(user_protocol, "stdin")
+        if _is_stream_protocol:
             stdin_arg = subprocess.DEVNULL if stdin is None else stdin
             stdout_arg = subprocess.DEVNULL if stdout is None else stdout
             stderr_arg = subprocess.DEVNULL if stderr is None else stderr
@@ -2072,7 +2073,7 @@ class Loop(_Loop):
             # connect_read_pipe to inject Mock attributes on the pipe
             # transport — our get_pipe_transport must return the same
             # transport instance so the Mock attributes are visible.
-            if sample_holder[0] is not None and _is_stream_protocol:
+            if _is_stream_protocol:
                 # Lazy target lookup: at the time we create the pipe
                 # transports, the user protocol hasn't been created yet
                 # (it is created by _wrapped_factory inside the C-level
@@ -2151,8 +2152,6 @@ class Loop(_Loop):
                 except BaseException:
                     pre_pipes = {}
                     raise
-
-            orig_factory = protocol_factory
 
             class _ReadPipeTransport:
                 """Async read pipe transport backed by a Popen file fd.
@@ -2402,22 +2401,11 @@ class Loop(_Loop):
                     return await waiter
 
             def _wrapped_factory():
-                # Reuse the sample protocol we already created in the
-                # PIPE-vs-DEVNULL detection above, so we don't call the
-                # user's factory twice (e.g. lambdas that close over state).
-                protocol = sample_holder[0]
-                if protocol is None:
-                    protocol = orig_factory()
-                else:
-                    sample_holder[0] = None
-                orig_cm = protocol.connection_made
-                orig_cl = protocol.connection_lost
-
                 class _ProtocolWrapper:
                     __slots__ = ("_proto", "_transport_holder", "_shared_wrapper")
 
                     def __init__(self):
-                        self._proto = protocol
+                        self._proto = user_protocol
                         self._transport_holder = [None]
                         self._shared_wrapper = None
 
@@ -2425,7 +2413,9 @@ class Loop(_Loop):
                         return getattr(self._proto, name)
 
                     def connection_made(self, transport):
-                        wrapper = _TransportWrapper(transport, outer_protocol=self)
+                        wrapper = _TransportWrapper(
+                            transport, outer_protocol=self._proto
+                        )
                         wrapper._pipes = pre_pipes
                         self._transport_holder[0] = wrapper
                         self._shared_wrapper = wrapper
@@ -2510,7 +2500,8 @@ class Loop(_Loop):
 
                     def connection_lost(self, exc):
                         try:
-                            orig_cl(exc)
+                            if orig_cl is not None:
+                                orig_cl(exc)
                         finally:
                             held = self._transport_holder[0]
                             rc = None
@@ -2527,7 +2518,7 @@ class Loop(_Loop):
 
                 return _ProtocolWrapper()
 
-            transport, protocol = await _Loop.subprocess_exec(
+            transport, protocol_wrapper = await _Loop.subprocess_exec(
                 self,
                 _wrapped_factory,
                 pid=popen.pid,
@@ -2535,11 +2526,22 @@ class Loop(_Loop):
             # Reuse the wrapper that connection_made already wired up, so
             # cached pipe transports (with the protocol bound) are visible
             # from outside the protocol_factory closure.
-            wrapper = protocol._shared_wrapper
+            wrapper = protocol_wrapper._shared_wrapper
             if wrapper is None:
-                wrapper = _TransportWrapper(transport)
-            return wrapper, protocol
+                wrapper = _TransportWrapper(transport, outer_protocol=user_protocol)
+            # BUG-471: Return the user's actual protocol instance, not the
+            # internal _ProtocolWrapper.
+            return wrapper, user_protocol
         except BaseException:
+            for pipe in (popen.stdin, popen.stdout, popen.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        logger.debug(
+                            "subprocess_exec cleanup: pipe close failed",
+                            exc_info=True,
+                        )
             if popen.poll() is None:
                 popen.kill()
                 popen.wait()

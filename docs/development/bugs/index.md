@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 452 |
-| Open | 31 |
+| Fixed | 453 |
+| Open | 30 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -506,7 +506,7 @@ Sorted by bug number. See individual bug files for details.
 | [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Fixed |
 | [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Fixed |
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Fixed |
-| [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Open |
+| [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Fixed |
 | [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Open |
 | [473](473.md) | Subprocess stream protocol duplicates pipe transports and leaks caches | Medium | Open |
 | [474](474.md) | `pidfd_exit_callback` reads uninitialized `siginfo_t` on WNOHANG no-state-change | High | Open |

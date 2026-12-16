@@ -246,3 +246,75 @@ def test_bug366_pidfd_closed_on_loop_close() -> None:
     assert leaked == 0, (
         f"subprocess pidfds leaked on loop close: {leaked} stray descriptors"
     )
+
+
+def test_bug471_factory_error_propagates_without_spawning(tmp_path) -> None:
+    """BUG-471: a failing protocol_factory or one returning None must fail
+    after a single invocation without spawning the child process."""
+    import sys
+
+    marker = tmp_path / "should_not_exist"
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        calls = [0]
+
+        def failing_factory():
+            calls[0] += 1
+            raise ValueError("factory boom")
+
+        with pytest.raises(ValueError, match="factory boom"):
+            await loop.subprocess_exec(
+                failing_factory,
+                sys.executable,
+                "-c",
+                f"open({str(marker)!r}, 'w').write('spawned')",
+            )
+        assert calls == [1]
+        assert not marker.exists()
+
+        none_calls = [0]
+
+        def none_factory():
+            none_calls[0] += 1
+            return None
+
+        with pytest.raises(AttributeError):
+            await loop.subprocess_exec(
+                none_factory,
+                sys.executable,
+                "-c",
+                f"open({str(marker)!r}, 'w').write('spawned')",
+            )
+        assert none_calls == [1]
+        assert not marker.exists()
+
+    talyn.run(main())
+
+
+def test_bug471_subprocess_exec_returns_user_protocol_not_wrapper() -> None:
+    """BUG-471: subprocess_exec must invoke protocol_factory once and return
+    the actual user protocol instance, not the internal _ProtocolWrapper."""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        calls = [0]
+        created = []
+
+        def factory():
+            calls[0] += 1
+            proto = SubprocessProtocolStub()
+            created.append(proto)
+            return proto
+
+        transport, protocol = await loop.subprocess_exec(factory, "/usr/bin/true")
+        assert calls == [1]
+        assert protocol is created[0]
+        assert type(protocol) is SubprocessProtocolStub
+        await protocol.exited
+        assert protocol.exit_code == 0
+        await protocol.closed
+        transport.close()
+
+    talyn.run(main())
