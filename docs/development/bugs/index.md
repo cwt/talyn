@@ -1,8 +1,8 @@
 ---
 type: index
 title: "Bug Tracker — talyn"
-description: "Individual bug entries for talyn, one file per bug. 451 bugs (numbered 1–452) discovered across audit passes."
-timestamp: "2026-11-26T00:00:00Z"
+description: "Individual bug entries for talyn, one file per bug. 498 bugs (numbered 1–499) discovered across audit passes."
+timestamp: "2026-12-16T00:00:00Z"
 ---
 
 # Bugs — talyn
@@ -15,23 +15,23 @@ Sorted by bug number. See individual bug files for details.
 
 | Severity | Count |
 |---|---:|
-| Critical | 63 |
-| High | 148 |
-| Medium-High | 37 |
-| Medium | 87 |
+| Critical | 69 |
+| High | 164 |
+| Medium-High | 38 |
+| Medium | 98 |
 | Medium-Mid | 11 |
 | Medium-Low | 22 |
-| Low | 83 |
-| **Total** | **451** |
+| Low | 96 |
+| **Total** | **498** |
 
 ## Summary by Status
 
 | Status | Count |
 |---|---:|
 | Fixed | 434 |
-| Open | 2 |
+| Open | 49 |
 | False Positive | 15 |
-| **Total** | **451** |
+| **Total** | **498** |
 
 ## All Bugs
 
@@ -488,4 +488,51 @@ Sorted by bug number. See individual bug files for details.
 | [450](450.md) | `enter_or_leave_task` double-syncs the shared 3.13 current-task registry | High | Fixed |
 | [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Fixed |
 | [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | False Positive |
+| [453](453.md) | `PyException_SetCause` steals exception ref and receives `PyTypeObject*` from `PyErr_Occurred` | Critical | Open |
+| [454](454.md) | `execute_hooks` use-after-free when a hook cancels a later hook | Critical | Open |
+| [455](455.md) | Generic `tp_new` leaves fd sentinel 0 in StreamServer and SubprocessTransport | Critical | Open |
+| [456](456.md) | `create_socket_connection` uses future after creation-data deinit | Critical | Open |
+| [457](457.md) | Handle GC traversal visits stale `python_payload` pointers after clear | Critical | Open |
+| [458](458.md) | Pre-park CQE drain overwrites full completion batches | High | Open |
+| [459](459.md) | Hook callback exceptions leave live Python exception on thread state | High | Open |
+| [460](460.md) | Task cleanup skipped on outer error completion paths | High | Open |
+| [461](461.md) | Fatal exceptions from future done callbacks wrapped in `BaseExceptionGroup` | High | Open |
+| [462](462.md) | `release_dynamic_ring_buffer` leaves pending Python exception | High | Open |
+| [463](463.md) | PseudoSocket `getpeername`/`setsockopt` hit unreachable on closed fd | High | Open |
+| [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Open |
+| [465](465.md) | `z_create_socket_connection` leaks creation data on pre-errdefer errors | High | Open |
+| [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Open |
+| [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Open |
+| [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Open |
+| [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Open |
+| [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Open |
+| [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Open |
+| [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Open |
+| [473](473.md) | Subprocess stream protocol duplicates pipe transports and leaks caches | Medium | Open |
+| [474](474.md) | `pidfd_exit_callback` reads uninitialized `siginfo_t` on WNOHANG no-state-change | High | Open |
+| [475](475.md) | Datagram heap receive buffer leaks if cleanup runs after loop close | Medium | Open |
+| [476](476.md) | `create_server` `sock=` dup fd leaks before StreamServer ownership | Medium | Open |
+| [477](477.md) | DNS lookup OOM returns `null` without callback or exception | Medium | Open |
+| [478](478.md) | Cancelled `create_transport_and_set_future_result` leaves future pending | Low | Open |
+| [479](479.md) | `create_connection` kwargs family/proto/local_addr/flags never applied | Medium | Open |
+| [480](480.md) | `parse_vector_call_kwargs` overwrites prefilled slots without releasing | Medium | Open |
+| [481](481.md) | `ensure_fd_limit` lowers inherited soft RLIMIT_NOFILE to 8256 | Medium | Open |
+| [482](482.md) | Subprocess pipe transports lifecycle/flow-control defects | High | Open |
+| [483](483.md) | `start_serving=False` ignored and `Server.serve_forever`/close lifecycle hangs | Medium | Open |
+| [484](484.md) | `talyn_module_exec` errdefers dead in `c_int` function | Medium | Open |
+| [485](485.md) | `py_decref_and_set_null` decrefs before clearing pointer | Medium | Open |
+| [486](486.md) | Future done callback slice invalidated by reentrant `Future.__init__` | Critical | Open |
+| [487](487.md) | `Future.add_done_callback` OOM leaks context/callback references | Low | Open |
+| [488](488.md) | `z_task_init` still decrefs borrowed `None` when `name=None` (BUG-295 live) | Low | Open |
+| [489](489.md) | TimerHandle re-initialization leaves cancelled state and old timer armed | Low | Open |
+| [490](490.md) | `Handle.cancelled()` inconsistent between threadsafe and non-threadsafe handles on `loop.close()` | Low | Open |
+| [491](491.md) | `create_unix_server` double-decrefs server if `set_future_exception` fails | Low | Open |
+| [492](492.md) | Datagram `get_extra_info` ignores caller default on closed/failed fd and takes unneeded owned None | Low | Open |
+| [493](493.md) | Missing loop thread/fork guards in several Loop entry points | Low | Open |
+| [494](494.md) | `IO.init` leaks `fixed_file_free` storage on `register_files_update` failure | Low | Open |
+| [495](495.md) | Five duplicated SSL protocol state machines have diverged fixes | Medium | Open |
+| [496](496.md) | Test-only Python pipe bridge, dispatch helpers, and legacy PseudoSocket | Low | Open |
+| [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Open |
+| [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Open |
+| [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Open |
 
