@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 477 |
-| Open | 6 |
+| Fixed | 478 |
+| Open | 5 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -531,7 +531,7 @@ Sorted by bug number. See individual bug files for details.
 | [493](493.md) | Missing loop thread/fork guards in several Loop entry points | Low | Fixed |
 | [494](494.md) | `IO.init` leaks `fixed_file_free` storage on `register_files_update` failure | Low | Fixed |
 | [495](495.md) | Five duplicated SSL protocol state machines have diverged fixes | Medium | Fixed |
-| [496](496.md) | Test-only Python pipe bridge, dispatch helpers, and legacy PseudoSocket | Low | Open |
+| [496](496.md) | Test-only Python pipe bridge, dispatch helpers, and legacy PseudoSocket | Low | Fixed |
 | [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Open |
 | [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Open |
 | [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Open |

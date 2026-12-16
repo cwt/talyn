@@ -1692,9 +1692,10 @@ class Loop(_Loop):
                 # subprocess_exec). The bridge protocol uses this holder
                 # to find the user protocol at data_received time.
 
-                class _ReadBridge(asyncio.BaseProtocol):
+                class _ReadBridge(asyncio.Protocol):
                     def __init__(self, fd):
                         self._fd = fd
+                        self._lost_notified = False
 
                     def data_received(self, data):
                         target = bridge_target[0]
@@ -1702,29 +1703,41 @@ class Loop(_Loop):
                             target.pipe_data_received(self._fd, data)
 
                     def eof_received(self):
-                        target = bridge_target[0]
-                        if target is not None:
-                            target.pipe_connection_lost(self._fd, None)
+                        # BUG-496: Return False so the transport closes and
+                        # calls connection_lost(None) once (matching stdlib
+                        # ReadSubprocessPipeProto) instead of firing
+                        # pipe_connection_lost twice.
+                        return False
 
                     def connection_lost(self, exc):
+                        if self._lost_notified:
+                            return
+                        self._lost_notified = True
                         target = bridge_target[0]
                         if target is not None:
                             target.pipe_connection_lost(self._fd, exc)
 
                 class _WriteBridge(asyncio.BaseProtocol):
+                    def __init__(self):
+                        self._lost_notified = False
+
                     def connection_made(self, transport):
                         pass
 
                     def connection_lost(self, exc):
+                        if self._lost_notified:
+                            return
+                        self._lost_notified = True
                         target = bridge_target[0]
-                        if target is not None and exc is not None:
-                            # Surface write errors via connection_lost on
-                            # the user protocol so StreamWriter.drain can
-                            # raise BrokenPipeError.
+                        if target is not None:
                             try:
                                 target.pipe_connection_lost(0, exc)
                             except Exception:
                                 logger.exception("WriteBridge connection_lost failed")
+
+                    def pause_writing(self):
+                        # BUG-496: Separate pause_writing method (previously
+                        # missing its `def` header and called on connection_lost).
                         target = bridge_target[0]
                         if target is not None and hasattr(target, "pause_writing"):
                             target.pause_writing()
@@ -2333,6 +2346,12 @@ with warnings.catch_warnings():
 
 
 class PseudoSocket:
+    """Legacy Python PseudoSocket shim retained for import/test compatibility.
+
+    Runtime transports use the native C type `talyn_zig.PseudoSocket`
+    (`src/utils/pseudosocket.zig`); see BUG-395 / BUG-496.
+    """
+
     def __init__(self, fd, family, type, proto=0):
         self._fd = fd
         self._family = family

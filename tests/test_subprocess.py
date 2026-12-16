@@ -635,3 +635,98 @@ def test_bug473_stream_protocol_no_duplicate_pipe_transports_and_unified_cache()
         assert p1.is_closing() is True
 
     talyn.run(main())
+
+
+def test_bug496_pipe_bridges_single_connection_lost_and_pause_writing() -> None:
+    """BUG-496: When connect_read_pipe/connect_write_pipe are mocked or
+    implemented, _ReadBridge must not double-deliver pipe_connection_lost on
+    eof_received + connection_lost, and _WriteBridge must expose a proper
+    pause_writing() method instead of calling pause_writing() inside
+    connection_lost()."""
+    import sys
+    from unittest.mock import MagicMock
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        captured_read: list[asyncio.BaseProtocol] = []
+        captured_write: list[asyncio.BaseProtocol] = []
+        events: list[tuple] = []
+
+        class FakeStreamProto(asyncio.SubprocessProtocol):
+            def __init__(self) -> None:
+                self.stdin = object()
+
+            def pipe_data_received(self, fd, data):
+                events.append(("data", fd, data))
+
+            def pipe_connection_lost(self, fd, exc):
+                events.append(("lost", fd, exc))
+
+            def pause_writing(self):
+                events.append(("pause_writing",))
+
+            def resume_writing(self):
+                events.append(("resume_writing",))
+
+        async def fake_connect_write_pipe(protocol_factory, pipe):
+            p = protocol_factory()
+            tr = MagicMock()
+            p.connection_made(tr)
+            captured_write.append(p)
+            return tr, p
+
+        async def fake_connect_read_pipe(protocol_factory, pipe):
+            p = protocol_factory()
+            tr = MagicMock()
+            captured_read.append(p)
+            return tr, p
+
+        orig_write = loop.connect_write_pipe
+        orig_read = loop.connect_read_pipe
+        loop.connect_write_pipe = fake_connect_write_pipe  # type: ignore[method-assign]
+        loop.connect_read_pipe = fake_connect_read_pipe  # type: ignore[method-assign]
+        try:
+            tr, _proto = await loop.subprocess_exec(
+                FakeStreamProto,
+                sys.executable,
+                "-c",
+                "pass",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                assert len(captured_write) == 1
+                assert len(captured_read) == 1
+                wb = captured_write[0]
+                rb = captured_read[0]
+
+                # _ReadBridge: eof_received returns False and does not call
+                # pipe_connection_lost; connection_lost delivers once.
+                rb.data_received(b"hi")
+                assert rb.eof_received() is False
+                rb.connection_lost(None)
+                rb.connection_lost(None)
+
+                # _WriteBridge: pause_writing / resume_writing are distinct
+                # flow-control callbacks; connection_lost must NOT call
+                # pause_writing().
+                wb.pause_writing()
+                wb.resume_writing()
+                wb.connection_lost(None)
+                wb.connection_lost(None)
+
+                assert events == [
+                    ("data", 1, b"hi"),
+                    ("lost", 1, None),
+                    ("pause_writing",),
+                    ("resume_writing",),
+                    ("lost", 0, None),
+                ]
+            finally:
+                tr.close()
+        finally:
+            loop.connect_write_pipe = orig_write  # type: ignore[method-assign]
+            loop.connect_read_pipe = orig_read  # type: ignore[method-assign]
+
+    talyn.run(main())
