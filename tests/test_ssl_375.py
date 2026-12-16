@@ -804,3 +804,261 @@ def test_bug470_connect_accepted_socket_server_side_tls():
     finally:
         os.unlink(keyf.name)
         os.unlink(certf.name)
+
+
+def test_bug495_unified_ssl_protocol_server_unix_and_start_tls(tmp_path):
+    """BUG-495: all five SSL paths share _SSLProtocol — verify Unix SSL server
+    graceful shutdown & flow control & post-close reference cleanup, TCP and
+    Unix server ssl_handshake_timeout enforcement without spurious
+    connection_lost, paused ciphertext requeue in _f(), and start_tls
+    close_notify + cleanup."""
+    import os
+    import subprocess
+    import tempfile
+
+    keyf = tempfile.NamedTemporaryFile(suffix=".key", delete=False)
+    certf = tempfile.NamedTemporaryFile(suffix=".crt", delete=False)
+    keyf.close()
+    certf.close()
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                keyf.name,
+                "-out",
+                certf.name,
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=certf.name, keyfile=keyf.name)
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        async def run():
+            loop = asyncio.get_running_loop()
+
+            # 1. Unix SSL server: graceful shutdown (close_notify) does not
+            #    stall for 30s, flow control flushes buffer in FIFO order, and
+            #    connection_lost releases _sslobj/_incoming/_outgoing.
+            unix_sock = str(tmp_path / "bug495_unix_ssl.sock")
+            server_ssl_protos = []
+            server_lost = loop.create_future()
+            client_received = bytearray()
+            client_got_all = loop.create_future()
+
+            class UnixServerProto(asyncio.Protocol):
+                def __init__(self):
+                    self.transport = None
+                    self.eof_seen = False
+
+                def connection_made(self, transport):
+                    self.transport = transport
+                    server_ssl_protos.append(transport._ssl_protocol)
+
+                def data_received(self, data):
+                    # Simulate backpressure pause on server SSL protocol.
+                    sp = self.transport._ssl_protocol
+                    sp.pause_writing()
+                    self.transport.write(b"FIRST_")
+                    sp.resume_writing()
+
+                def resume_writing(self):
+                    self.transport.write(b"SECOND")
+
+                def eof_received(self):
+                    self.eof_seen = True
+                    return True
+
+                def connection_lost(self, exc):
+                    if not server_lost.done():
+                        server_lost.set_result(exc)
+
+            class UnixClientProto(asyncio.Protocol):
+                def __init__(self):
+                    self.transport = None
+                    self.lost = loop.create_future()
+
+                def connection_made(self, transport):
+                    self.transport = transport
+
+                def data_received(self, data):
+                    client_received.extend(data)
+                    if len(client_received) >= len(b"FIRST_SECOND"):
+                        if not client_got_all.done():
+                            client_got_all.set_result(bytes(client_received))
+
+                def connection_lost(self, exc):
+                    if not self.lost.done():
+                        self.lost.set_result(exc)
+
+            unix_srv = await loop.create_unix_server(
+                UnixServerProto,
+                unix_sock,
+                ssl=server_ctx,
+                ssl_handshake_timeout=2.0,
+                ssl_shutdown_timeout=10.0,
+            )
+            try:
+                client_tr, client_proto = await loop.create_unix_connection(
+                    UnixClientProto,
+                    unix_sock,
+                    ssl=client_ctx,
+                    ssl_handshake_timeout=2.0,
+                    ssl_shutdown_timeout=10.0,
+                )
+                client_ssl_proto = client_tr._ssl_protocol
+                # Verify _f() requeues ciphertext when raw transport is paused.
+                orig_raw = client_ssl_proto._raw_t
+                client_ssl_proto._raw_t = _PausedRawTransport()
+                client_ssl_proto._outgoing.write(b"queued-cipher")
+                client_ssl_proto._f()
+                assert client_ssl_proto._outgoing.read() == b"queued-cipher"
+                client_ssl_proto._raw_t = orig_raw
+
+                client_tr.write(b"go")
+                assert await asyncio.wait_for(client_got_all, timeout=2.0) == b"FIRST_SECOND"
+
+                # Initiate graceful TLS shutdown from client; Unix server must
+                # continue shutdown on close_notify promptly (<< 10s timeout).
+                client_tr.close()
+                await asyncio.wait_for(server_lost, timeout=2.0)
+                await asyncio.wait_for(client_proto.lost, timeout=2.0)
+
+                assert len(server_ssl_protos) == 1
+                assert server_ssl_protos[0]._sslobj is None
+                assert server_ssl_protos[0]._incoming is None
+                assert server_ssl_protos[0]._outgoing is None
+                assert client_ssl_proto._sslobj is None
+                assert client_tr.get_extra_info("sslcontext", "gone") == "gone"
+            finally:
+                unix_srv.close()
+                await unix_srv.wait_closed()
+
+            # 2. TCP & Unix SSL servers enforce ssl_handshake_timeout and do not
+            #    invoke app_protocol.connection_lost if handshake never finished.
+            for use_unix in (False, True):
+                spurious_events = []
+                handled_timeouts = []
+
+                def exc_handler(_loop, ctx):
+                    handled_timeouts.append(ctx)
+
+                prev_handler = loop.get_exception_handler()
+                loop.set_exception_handler(exc_handler)
+
+                class NeverConnectedServerProto(asyncio.Protocol):
+                    def connection_made(self, transport):
+                        spurious_events.append("connection_made")
+
+                    def connection_lost(self, exc):
+                        spurious_events.append("connection_lost")
+
+                peer_closed = loop.create_future()
+
+                class StallingPlainClient(asyncio.Protocol):
+                    def connection_lost(self, exc):
+                        if not peer_closed.done():
+                            peer_closed.set_result(exc)
+
+                try:
+                    if use_unix:
+                        stall_path = str(tmp_path / "bug495_stall_unix.sock")
+                        srv = await loop.create_unix_server(
+                            NeverConnectedServerProto,
+                            stall_path,
+                            ssl=server_ctx,
+                            ssl_handshake_timeout=0.1,
+                        )
+                        raw_tr, _ = await loop.create_unix_connection(
+                            StallingPlainClient, stall_path
+                        )
+                    else:
+                        srv = await loop.create_server(
+                            NeverConnectedServerProto,
+                            "127.0.0.1",
+                            0,
+                            ssl=server_ctx,
+                            ssl_handshake_timeout=0.1,
+                        )
+                        h, p = srv.sockets[0].getsockname()[:2]
+                        raw_tr, _ = await loop.create_connection(
+                            StallingPlainClient, h, p
+                        )
+                    try:
+                        await asyncio.wait_for(peer_closed, timeout=2.0)
+                        await asyncio.sleep(0.05)
+                        assert spurious_events == []
+                        assert any(
+                            isinstance(c.get("exception"), ConnectionAbortedError)
+                            for c in handled_timeouts
+                        )
+                    finally:
+                        raw_tr.close()
+                        srv.close()
+                        await srv.wait_closed()
+                finally:
+                    loop.set_exception_handler(prev_handler)
+
+            # 3. start_tls handles peer close_notify promptly and releases refs.
+            start_tls_eof = loop.create_future()
+            start_tls_lost = loop.create_future()
+            start_tls_ssl_protos = []
+
+            class StartTlsClientProto(asyncio.Protocol):
+                def __init__(self):
+                    self.transport = None
+
+                def connection_made(self, transport):
+                    self.transport = transport
+
+                def eof_received(self):
+                    if not start_tls_eof.done():
+                        start_tls_eof.set_result(True)
+                    return False
+
+                def connection_lost(self, exc):
+                    if not start_tls_lost.done():
+                        start_tls_lost.set_result(exc)
+
+            async def handle_start_tls_server(reader, writer):
+                await reader._wait_for_data("bug495_start_tls")
+                await writer.start_tls(server_ctx)
+                writer.close()
+                await writer.wait_closed()
+
+            st_srv = await asyncio.start_server(handle_start_tls_server, "127.0.0.1", 0)
+            st_host, st_port = st_srv.sockets[0].getsockname()[:2]
+            try:
+                raw_tr, cproto = await loop.create_connection(
+                    StartTlsClientProto, st_host, st_port
+                )
+                tls_tr = await loop.start_tls(
+                    raw_tr, cproto, client_ctx, ssl_handshake_timeout=2.0
+                )
+                start_tls_ssl_protos.append(tls_tr._ssl_protocol)
+                await asyncio.wait_for(start_tls_eof, timeout=2.0)
+                await asyncio.wait_for(start_tls_lost, timeout=2.0)
+                assert start_tls_ssl_protos[0]._sslobj is None
+                assert start_tls_ssl_protos[0]._incoming is None
+                assert start_tls_ssl_protos[0]._outgoing is None
+            finally:
+                st_srv.close()
+                await st_srv.wait_closed()
+
+        talyn.run(run())
+    finally:
+        os.unlink(keyf.name)
+        os.unlink(certf.name)

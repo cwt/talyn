@@ -248,9 +248,11 @@ class _SSLTransportWrapper:
     def get_extra_info(self, name, default=None):
         match name:
             case "sslcontext":
-                return self._ssp._sslobj.context
+                sslobj = self._ssp._sslobj if self._ssp is not None else None
+                return sslobj.context if sslobj is not None else default
             case "ssl_object":
-                return self._ssp._sslobj
+                sslobj = self._ssp._sslobj if self._ssp is not None else None
+                return sslobj if sslobj is not None else default
             case _:
                 return self._raw_t.get_extra_info(name, default)
 
@@ -304,6 +306,336 @@ class _SSLTransportWrapper:
 
     def set_protocol(self, protocol):
         self._raw_t.set_protocol(protocol)
+
+
+def _validate_ssl_timeouts(
+    ssl_handshake_timeout: float | None,
+    ssl_shutdown_timeout: float | None,
+) -> None:
+    if ssl_handshake_timeout is not None and ssl_handshake_timeout <= 0:
+        raise ValueError(
+            f"ssl_handshake_timeout should be a positive number, "
+            f"got {ssl_handshake_timeout}"
+        )
+    if ssl_shutdown_timeout is not None and ssl_shutdown_timeout <= 0:
+        raise ValueError(
+            f"ssl_shutdown_timeout should be a positive number, "
+            f"got {ssl_shutdown_timeout}"
+        )
+
+
+class _SSLProtocol(asyncio.BufferedProtocol):
+    """Unified TLS/SSL BufferedProtocol state machine (BUG-495).
+
+    Shared across start_tls, TCP/Unix client connections, accepted sockets,
+    and TCP/Unix servers so handshake timeouts, flow control, EOF/close_notify
+    shutdown continuation, paused ciphertext requeue, and post-close reference
+    cleanup stay consistent everywhere.
+    """
+
+    def __init__(
+        self,
+        loop,
+        ssl_module,
+        *,
+        app_protocol=None,
+        protocol_factory=None,
+        sslobj=None,
+        incoming=None,
+        outgoing=None,
+        sslcontext=None,
+        server_side: bool = False,
+        server_hostname: str | None = None,
+        waiter: asyncio.Future[Any] | None = None,
+        wrapper_holder: list[Any] | None = None,
+        handshake_timeout: float | None = None,
+        shutdown_timeout: float | None = None,
+        call_app_connection_made: bool = True,
+    ):
+        self._loop = loop
+        self._sslmod = ssl_module
+        self._buf = bytearray(65536)
+        self._view = memoryview(self._buf)
+        self._hs = False
+        if sslobj is None:
+            incoming = ssl_module.MemoryBIO()
+            outgoing = ssl_module.MemoryBIO()
+            sslobj = sslcontext.wrap_bio(
+                incoming,
+                outgoing,
+                server_side=server_side,
+                server_hostname=server_hostname,
+            )
+        self._sslobj = sslobj
+        self._incoming = incoming
+        self._outgoing = outgoing
+        self._ap = app_protocol
+        self._protocol_factory = protocol_factory
+        self._waiter = waiter
+        self._wrapper_holder = wrapper_holder
+        self._handshake_timeout = handshake_timeout
+        self._shutdown_timeout = shutdown_timeout
+        self._call_app_connection_made = call_app_connection_made
+        self._handshake_timeout_handle = None
+        self._wrapper = None
+        self._raw_t = None
+        self._running = True
+        self._ssl_writing_paused = False
+        self._write_wants_read = False
+        self._write_wants_write = False
+        # For start_tls (call_app_connection_made=False), the application
+        # protocol already received connection_made on the plaintext transport.
+        self._app_connected = not call_app_connection_made
+        self._connection_lost_called = False
+
+    def get_buffer(self, n):
+        return self._view[:n]
+
+    def _cancel_handshake_timeout(self):
+        if self._handshake_timeout_handle is not None:
+            self._handshake_timeout_handle.cancel()
+            self._handshake_timeout_handle = None
+
+    def _on_handshake_timeout(self):
+        self._handshake_timeout_handle = None
+        if self._hs:
+            return
+        self._running = False
+        msg = (
+            f"SSL handshake is taking longer than "
+            f"{self._handshake_timeout} seconds: "
+            f"aborting the connection"
+        )
+        exc = ConnectionAbortedError(msg)
+        if self._waiter is not None and not self._waiter.done():
+            self._waiter.set_exception(exc)
+        elif (
+            self._waiter is None
+            and self._loop is not None
+            and not self._loop.is_closed()
+        ):
+            self._loop.call_exception_handler(
+                {
+                    "message": msg,
+                    "exception": exc,
+                    "transport": self._raw_t,
+                    "protocol": self,
+                }
+            )
+        if self._raw_t is not None:
+            self._raw_t.close()
+
+    def buffer_updated(self, n):
+        if not self._running or self._incoming is None:
+            return
+        try:
+            self._incoming.write(self._buf[:n])
+            if self._wrapper is not None and self._wrapper._closing:
+                self._wrapper._start_shutdown()
+            elif not self._hs:
+                self._h()
+            else:
+                self._r()
+        except Exception:
+            logger.exception("Unhandled exception in SSL buffer_updated")
+            self._running = False
+            if self._raw_t is not None:
+                self._raw_t.close()
+
+    def connection_made(self, t):
+        self._raw_t = t
+        if self._ap is None and self._protocol_factory is not None:
+            self._ap = self._protocol_factory()
+        self._wrapper = _SSLTransportWrapper(
+            self,
+            t,
+            self._sslmod,
+            shutdown_timeout=self._shutdown_timeout,
+            loop=self._loop,
+        )
+        if self._wrapper_holder is not None:
+            self._wrapper_holder[0] = self._wrapper
+        if (
+            self._handshake_timeout is not None
+            and self._loop is not None
+            and not self._loop.is_closed()
+        ):
+            self._handshake_timeout_handle = self._loop.call_later(
+                self._handshake_timeout, self._on_handshake_timeout
+            )
+        self._h()
+
+    def connection_lost(self, e):
+        self._running = False
+        self._cancel_handshake_timeout()
+        if self._wrapper is not None:
+            if self._wrapper._shutdown_timeout_handle is not None:
+                self._wrapper._shutdown_timeout_handle.cancel()
+                self._wrapper._shutdown_timeout_handle = None
+        if self._waiter is not None and not self._waiter.done():
+            exc = e() if isinstance(e, type) else e
+            self._waiter.set_exception(
+                exc or ConnectionResetError("TLS handshake failed")
+            )
+        if (
+            self._ap is not None
+            and self._app_connected
+            and not self._connection_lost_called
+        ):
+            self._connection_lost_called = True
+            try:
+                self._ap.connection_lost(e)
+            except Exception:
+                logger.exception("Unhandled exception in event loop callback")
+        # Release references that would keep the SSLContext alive after the
+        # connection is fully closed (BUG-396 / BUG-495).
+        self._sslobj = None
+        self._incoming = None
+        self._outgoing = None
+
+    def eof_received(self):
+        if not self._hs:
+            if self._waiter is not None and not self._waiter.done():
+                self._waiter.set_exception(
+                    ConnectionResetError("TLS handshake failed")
+                )
+            return False
+        if not self._app_connected or self._ap is None:
+            return False
+        try:
+            return self._ap.eof_received()
+        except Exception:
+            logger.exception("Unhandled exception in SSL eof_received")
+            return False
+
+    def pause_writing(self):
+        self._ssl_writing_paused = True
+        if self._ap is not None and hasattr(self._ap, "pause_writing"):
+            try:
+                self._ap.pause_writing()
+            except Exception:
+                logger.exception("Unhandled exception in event loop callback")
+
+    def resume_writing(self):
+        self._ssl_writing_paused = False
+        self._write_wants_write = False
+        # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying the
+        # application protocol so synchronous writes stay in FIFO order.
+        if self._wrapper is not None:
+            self._wrapper._flush_write_buffer()
+        self._f()
+        if (
+            self._wrapper is not None
+            and self._wrapper._closing
+            and not self._wrapper._write_buffer
+        ):
+            self._wrapper._start_shutdown()
+            return
+        if self._ap is not None and hasattr(self._ap, "resume_writing"):
+            try:
+                self._ap.resume_writing()
+            except Exception:
+                logger.exception("Unhandled exception in event loop callback")
+
+    def _h(self):
+        if self._sslobj is None:
+            return
+        try:
+            self._sslobj.do_handshake()
+        except (self._sslmod.SSLWantReadError, self._sslmod.SSLWantWriteError):
+            self._f()
+        except Exception as exc:
+            self._running = False
+            self._cancel_handshake_timeout()
+            if self._waiter is not None:
+                if not self._waiter.done():
+                    self._waiter.set_exception(exc)
+            else:
+                logger.exception("Unhandled exception during SSL handshake")
+            if self._raw_t is not None:
+                self._raw_t.close()
+        else:
+            self._hs = True
+            self._cancel_handshake_timeout()
+            if self._waiter is not None and not self._waiter.done():
+                self._waiter.set_result(None)
+            self._f()
+            if self._call_app_connection_made and self._ap is not None:
+                self._app_connected = True
+                self._ap.connection_made(self._wrapper)
+            if (
+                self._running
+                and self._incoming is not None
+                and self._incoming.pending
+                and self._loop is not None
+                and not self._loop.is_closed()
+            ):
+                self._loop.call_soon(self._r)
+
+    def _r(self):
+        if not self._running or self._sslobj is None:
+            return
+        chunks = []
+        got_eof = False
+        while self._running and self._sslobj is not None:
+            try:
+                d = self._sslobj.read(65536)
+            except self._sslmod.SSLWantReadError:
+                break
+            except self._sslmod.SSLWantWriteError:
+                self._f()
+                break
+            except self._sslmod.SSLEOFError:
+                # Peer sent close_notify
+                got_eof = True
+                break
+            except (self._sslmod.SSLSyscallError, self._sslmod.SSLError):
+                got_eof = True
+                break
+            if not d:
+                got_eof = True
+                break
+            chunks.append(d)
+        if chunks and self._ap is not None:
+            try:
+                self._ap.data_received(b"".join(chunks))
+            except Exception:
+                logger.exception("Unhandled exception in event loop callback")
+        if self._outgoing is not None and self._outgoing.pending:
+            self._f()
+        if self._write_wants_read and self._wrapper is not None:
+            self._write_wants_read = False
+            self._wrapper._flush_write_buffer()
+            self._f()
+            if self._wrapper._closing and not self._wrapper._write_buffer:
+                self._wrapper._start_shutdown()
+        if got_eof:
+            if self._ap is not None:
+                try:
+                    self._ap.eof_received()
+                except Exception:
+                    logger.exception(
+                        "Unhandled exception in app_protocol.eof_received"
+                    )
+            if self._wrapper is not None:
+                self._wrapper._start_shutdown()
+
+    def _f(self):
+        if self._outgoing is None or self._raw_t is None:
+            return
+        d = self._outgoing.read()
+        if d:
+            try:
+                self._raw_t.write(d)
+            except RuntimeError as e:
+                if "Writing operations are paused" in str(e):
+                    # BUG-375 / BUG-495: the raw transport is paused at
+                    # protocol level. Put the ciphertext back into the
+                    # outgoing MemoryBIO so the next _f() re-reads it in
+                    # order instead of losing bytes or interleaving writes.
+                    self._outgoing.write(d)
+                else:
+                    raise
 
 
 class ExceptionContext(TypedDict):
@@ -708,7 +1040,6 @@ class Loop(_Loop):
         ssl_handshake_timeout=None,
         ssl_shutdown_timeout=None,
     ):
-        self_loop = self
         import ssl as ssl_module
 
         if not isinstance(sslcontext, ssl_module.SSLContext):
@@ -716,6 +1047,7 @@ class Loop(_Loop):
                 f"sslcontext is expected to be an instance of ssl.SSLContext, "
                 f"got {sslcontext!r}"
             )
+        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
 
         incoming = ssl_module.MemoryBIO()
         outgoing = ssl_module.MemoryBIO()
@@ -727,164 +1059,24 @@ class Loop(_Loop):
         )
 
         waiter = self.create_future()
-        wrapper_holder = [None]
+        wrapper_holder: list[Any] = [None]
+        handshake_timeout = (
+            ssl_handshake_timeout if ssl_handshake_timeout is not None else 60.0
+        )
 
-        class _SP(asyncio.BufferedProtocol):
-            def __init__(self):
-                self._buf = bytearray(65536)
-                self._view = memoryview(self._buf)
-                self._hs = False
-                self._sslobj = sslobj_temp
-                self._incoming = incoming
-                self._outgoing = outgoing
-                self._ap = protocol
-                self._running = True
-                self._raw_t = None
-
-            def get_buffer(self, n):
-                return self._view[:n]
-
-            def buffer_updated(self, n):
-                try:
-                    self._incoming.write(self._buf[:n])
-                    if hasattr(self, "_wrapper") and self._wrapper._closing:
-                        self._wrapper._start_shutdown()
-                    elif not self._hs:
-                        self._h()
-                    else:
-                        self._r()
-                except Exception:
-                    logger.exception("Unhandled exception in SSL pipe buffer_updated")
-                    self._running = False
-                    self._raw_t.close()
-
-            def connection_made(self, t):
-                self._raw_t = t
-                self._wrapper = _SSLTransportWrapper(
-                    self,
-                    t,
-                    ssl_module,
-                    shutdown_timeout=ssl_shutdown_timeout,
-                    loop=self_loop,
-                )
-                wrapper_holder[0] = self._wrapper
-                self._h()
-
-            def connection_lost(self, e):
-                self._running = False
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    if self._wrapper._shutdown_timeout_handle is not None:
-                        self._wrapper._shutdown_timeout_handle.cancel()
-                        self._wrapper._shutdown_timeout_handle = None
-                try:
-                    self._ap.connection_lost(e)
-                except Exception:
-                    logger.exception("Unhandled exception in event loop callback")
-                if not waiter.done():
-                    if isinstance(e, type):
-                        e = e()
-                    waiter.set_exception(e or ConnectionResetError())
-
-            def eof_received(self):
-                if not self._hs:
-                    if not waiter.done():
-                        waiter.set_exception(
-                            ConnectionResetError("TLS handshake failed")
-                        )
-                    return False
-                try:
-                    return self._ap.eof_received()
-                except Exception:
-                    logger.exception("Unhandled exception in SSL pipe eof_received")
-                    return False
-
-            def pause_writing(self):
-                # Pause SSL layer writing - this is called when the transport's
-                # write buffer exceeds the high-water mark
-                self._ssl_writing_paused = True
-                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
-                    try:
-                        self._ap.pause_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def resume_writing(self):
-                # Resume SSL layer writing - this is called when the transport's
-                # write buffer drains below the low-water mark
-                self._ssl_writing_paused = False
-                self._write_wants_write = False
-                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
-                # the application protocol so any synchronous write() inside
-                # resume_writing() cannot bypass older queued bytes.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
-                if (
-                    hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                    and self._wrapper._closing
-                    and not self._wrapper._write_buffer
-                ):
-                    self._wrapper._start_shutdown()
-                    return
-                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
-                    try:
-                        self._ap.resume_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def _h(self):
-                try:
-                    self._sslobj.do_handshake()
-                except ssl_module.SSLWantReadError:
-                    self._f()
-                except ssl_module.SSLWantWriteError:
-                    self._f()
-                except Exception as exc:
-                    self._running = False
-                    if not waiter.done():
-                        waiter.set_exception(exc)
-                    self._raw_t.close()
-                else:
-                    self._hs = True
-                    if not waiter.done():
-                        waiter.set_result(None)
-                    self._f()
-
-            def _r(self):
-                chunks = []
-                while self._running:
-                    try:
-                        d = self._sslobj.read(65536)
-                    except ssl_module.SSLWantReadError:
-                        break
-                    except (ssl_module.SSLSyscallError, ssl_module.SSLError):
-                        break
-                    if not d:
-                        break
-                    chunks.append(d)
-                if chunks:
-                    try:
-                        self._ap.data_received(b"".join(chunks))
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-                if (
-                    getattr(self, "_write_wants_read", False)
-                    and hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                ):
-                    self._write_wants_read = False
-                    self._wrapper._flush_write_buffer()
-                    self._f()
-                    if self._wrapper._closing and not self._wrapper._write_buffer:
-                        self._wrapper._start_shutdown()
-
-            def _f(self):
-                d = self._outgoing.read()
-                if d:
-                    self._raw_t.write(d)
-
-        ssl_protocol = _SP()
+        ssl_protocol = _SSLProtocol(
+            self,
+            ssl_module,
+            app_protocol=protocol,
+            sslobj=sslobj_temp,
+            incoming=incoming,
+            outgoing=outgoing,
+            waiter=waiter,
+            wrapper_holder=wrapper_holder,
+            handshake_timeout=handshake_timeout,
+            shutdown_timeout=ssl_shutdown_timeout,
+            call_app_connection_made=False,
+        )
 
         from asyncio.streams import StreamReaderProtocol
 
@@ -924,8 +1116,9 @@ class Loop(_Loop):
         self.call_soon(transport.resume_reading)
 
         try:
-            await asyncio.wait_for(waiter, timeout=ssl_handshake_timeout or 60)
+            await waiter
         except BaseException:
+            ssl_protocol._cancel_handshake_timeout()
             transport.close()
             raise
 
@@ -952,9 +1145,9 @@ class Loop(_Loop):
         dns_timeout: float | None,
         server_side: bool = False,
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
-        self_loop = self
         import ssl as ssl_module
 
+        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
         sslcontext = ssl
 
         if server_side:
@@ -994,194 +1187,22 @@ class Loop(_Loop):
         waiter = self.create_future()
         app_protocol = protocol_factory()
         wrapper_holder: list[Any] = [None]
+        ssl_protocol = _SSLProtocol(
+            self,
+            ssl_module,
+            app_protocol=app_protocol,
+            sslobj=sslobj,
+            incoming=incoming,
+            outgoing=outgoing,
+            waiter=waiter,
+            wrapper_holder=wrapper_holder,
+            handshake_timeout=ssl_handshake_timeout,
+            shutdown_timeout=ssl_shutdown_timeout,
+            call_app_connection_made=True,
+        )
 
-        class SP(asyncio.BufferedProtocol):
-            def __init__(self):
-                self._buf = bytearray(65536)
-                self._view = memoryview(self._buf)
-                self._hs = False
-                self._sslobj = sslobj
-                self._incoming = incoming
-                self._outgoing = outgoing
-                self._ap = app_protocol
-                self._ssl_writing_paused = False
-                self._app_connected = False
-                self._connection_lost_called = False
-
-            def get_buffer(self, n):
-                return self._view[:n]
-
-            def buffer_updated(self, n):
-                if self._incoming is None:
-                    return
-                self._incoming.write(self._buf[:n])
-                if hasattr(self, "_wrapper") and self._wrapper._closing:
-                    self._wrapper._start_shutdown()
-                elif not self._hs:
-                    self._h()
-                else:
-                    self._r()
-
-            def connection_made(self, t):
-                self._raw_t = t
-                self._wrapper = _SSLTransportWrapper(
-                    self,
-                    t,
-                    ssl_module,
-                    shutdown_timeout=ssl_shutdown_timeout,
-                    loop=self_loop,
-                )
-                wrapper_holder[0] = self._wrapper
-                self._h()
-
-            def connection_lost(self, e):
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    if self._wrapper._shutdown_timeout_handle is not None:
-                        self._wrapper._shutdown_timeout_handle.cancel()
-                        self._wrapper._shutdown_timeout_handle = None
-                if not waiter.done():
-                    exc = e() if isinstance(e, type) else e
-                    waiter.set_exception(
-                        exc or ConnectionResetError("TLS handshake failed")
-                    )
-                if self._app_connected and not self._connection_lost_called:
-                    self._connection_lost_called = True
-                    try:
-                        self._ap.connection_lost(e)
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-                # Release references that would keep the SSLContext
-                # alive after the connection is fully closed (so the
-                # caller can drop the only remaining strong reference
-                # without keeping the SSLContext alive).
-                self._sslobj = None
-                self._incoming = None
-                self._outgoing = None
-
-            def eof_received(self):
-                if not self._hs:
-                    if not waiter.done():
-                        waiter.set_exception(
-                            ConnectionResetError("TLS handshake failed")
-                        )
-                    return False
-                if not self._app_connected:
-                    return False
-                try:
-                    return self._ap.eof_received()
-                except Exception:
-                    return False
-
-            def pause_writing(self):
-                # Pause SSL layer writing - this is called when the transport's
-                # write buffer exceeds the high-water mark
-                self._ssl_writing_paused = True
-                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
-                    try:
-                        self._ap.pause_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def resume_writing(self):
-                # Resume SSL layer writing - this is called when the transport's
-                # write buffer drains below the low-water mark
-                self._ssl_writing_paused = False
-                self._write_wants_write = False
-                # BUG-468: flush buffered plaintext BEFORE notifying the
-                # application protocol so synchronous writes stay in FIFO order.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
-                if (
-                    hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                    and self._wrapper._closing
-                    and not self._wrapper._write_buffer
-                ):
-                    self._wrapper._start_shutdown()
-                    return
-                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
-                    try:
-                        self._ap.resume_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def _h(self):
-                try:
-                    self._sslobj.do_handshake()
-                except ssl_module.SSLWantReadError:
-                    self._f()
-                except ssl_module.SSLWantWriteError:
-                    self._f()
-                except Exception as exc:
-                    if not waiter.done():
-                        waiter.set_exception(exc)
-                else:
-                    self._hs = True
-                    if not waiter.done():
-                        waiter.set_result(None)
-                    self._f()
-                    self._app_connected = True
-                    app_protocol.connection_made(self._wrapper)
-
-            def _r(self):
-                chunks = []
-                got_eof = False
-                while True:
-                    try:
-                        d = self._sslobj.read(65536)
-                    except ssl_module.SSLWantReadError:
-                        break
-                    except ssl_module.SSLEOFError:
-                        # Peer sent close_notify
-                        got_eof = True
-                        break
-                    except (ssl_module.SSLSyscallError, ssl_module.SSLError):
-                        got_eof = True
-                        break
-                    if not d:
-                        got_eof = True
-                        break
-                    chunks.append(d)
-                if chunks:
-                    app_protocol.data_received(b"".join(chunks))
-                if (
-                    getattr(self, "_write_wants_read", False)
-                    and hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                ):
-                    self._write_wants_read = False
-                    self._wrapper._flush_write_buffer()
-                    self._f()
-                    if self._wrapper._closing and not self._wrapper._write_buffer:
-                        self._wrapper._start_shutdown()
-                if got_eof:
-                    try:
-                        app_protocol.eof_received()
-                    except Exception:
-                        logger.exception(
-                            "Unhandled exception in app_protocol.eof_received"
-                        )
-                    if hasattr(self, "_wrapper"):
-                        self._wrapper._start_shutdown()
-
-            def _f(self):
-                d = self._outgoing.read()
-                if d:
-                    try:
-                        self._raw_t.write(d)
-                    except RuntimeError as e:
-                        if "Writing operations are paused" in str(e):
-                            # BUG-375: the raw transport is paused at
-                            # protocol level. Put the ciphertext back
-                            # into the outgoing MemoryBIO so the next
-                            # _f() re-reads it in order — the previous
-                            # raw os.write() bypass lost the tail on
-                            # EAGAIN (truncated TLS records) and
-                            # interleaved with queued io_uring writes.
-                            self._outgoing.write(d)
-                        else:
-                            raise
+        def make_ssl_protocol():
+            return ssl_protocol
 
         kwargs: dict[str, Any] = {}
         if family:
@@ -1206,49 +1227,26 @@ class Loop(_Loop):
         if sock is not None:
             transport, _ = await _Loop.create_connection(
                 self,
-                SP,
+                make_ssl_protocol,
                 **kwargs,
             )
         else:
             transport, _ = await _Loop.create_connection(
                 self,
-                SP,
+                make_ssl_protocol,
                 host,
                 port,
                 **kwargs,
             )
 
-        if ssl_handshake_timeout is not None:
-
-            def on_timeout():
-                if not waiter.done():
-                    msg = (
-                        f"SSL handshake is taking longer than "
-                        f"{ssl_handshake_timeout} seconds: "
-                        f"aborting the connection"
-                    )
-                    waiter.set_exception(ConnectionAbortedError(msg))
-                    transport.close()
-
-            timeout_handle = self.call_later(ssl_handshake_timeout, on_timeout)
-            try:
-                await waiter
-            except BaseException:
-                timeout_handle.cancel()
-                # BUG-375: a failed handshake (SSLError from the peer's
-                # non-TLS state, or cancellation of the awaiting task)
-                # left the raw_transport's socket open when the timeout
-                # itself had not fired; mirror the non-timeout branch.
-                transport.close()
-                raise
-            finally:
-                timeout_handle.cancel()
-        else:
-            try:
-                await waiter
-            except BaseException:
-                transport.close()
-                raise
+        try:
+            await waiter
+        except BaseException:
+            ssl_protocol._cancel_handshake_timeout()
+            # BUG-375: always close the raw transport on handshake failure,
+            # timeout, or cancellation so the socket never leaks.
+            transport.close()
+            raise
 
         return wrapper_holder[0] or transport, app_protocol
 
@@ -1331,154 +1329,22 @@ class Loop(_Loop):
         start_serving: bool,
         dns_timeout: float | None,
     ) -> "Server":
-        self_loop = self
         import ssl as ssl_module
 
+        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
         sslcontext = ssl
 
-        class SSP(asyncio.BufferedProtocol):
-            def __init__(self):
-                self._buf = bytearray(65536)
-                self._view = memoryview(self._buf)
-                self._hs = False
-                incoming = ssl_module.MemoryBIO()
-                outgoing = ssl_module.MemoryBIO()
-                self._sslobj = sslcontext.wrap_bio(
-                    incoming,
-                    outgoing,
-                    server_side=True,
-                )
-                self._incoming = incoming
-                self._outgoing = outgoing
-
-            def get_buffer(self, n):
-                return self._view[:n]
-
-            def buffer_updated(self, n):
-                self._incoming.write(self._buf[:n])
-                if hasattr(self, "_wrapper") and self._wrapper._closing:
-                    self._wrapper._start_shutdown()
-                elif not self._hs:
-                    self._h()
-                else:
-                    self._r()
-
-            def connection_made(self, t):
-                self._raw_t = t
-                self._ap = protocol_factory()
-                self._wrapper = _SSLTransportWrapper(
-                    self,
-                    self._raw_t,
-                    ssl_module,
-                    shutdown_timeout=ssl_shutdown_timeout,
-                    loop=self_loop,
-                )
-                self._h()
-
-            def connection_lost(self, e):
-                self._ap.connection_lost(e)
-
-            def eof_received(self):
-                self._ap.eof_received()
-                return False
-
-            def pause_writing(self):
-                # Pause SSL layer writing - this is called when the transport's
-                # write buffer exceeds the high-water mark
-                self._ssl_writing_paused = True
-                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
-                    try:
-                        self._ap.pause_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def resume_writing(self):
-                # Resume SSL layer writing - this is called when the transport's
-                # write buffer drains below the low-water mark
-                self._ssl_writing_paused = False
-                self._write_wants_write = False
-                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
-                # the application protocol so any synchronous write() inside
-                # resume_writing() cannot bypass older queued bytes.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
-                if (
-                    hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                    and self._wrapper._closing
-                    and not self._wrapper._write_buffer
-                ):
-                    self._wrapper._start_shutdown()
-                    return
-                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
-                    try:
-                        self._ap.resume_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def _h(self):
-                try:
-                    self._sslobj.do_handshake()
-                except ssl_module.SSLWantReadError:
-                    self._f()
-                except ssl_module.SSLWantWriteError:
-                    self._f()
-                except Exception:
-                    logger.exception(
-                        "Unhandled exception during SSL handshake in SSLProtocolSource"
-                    )
-                    self._raw_t.close()
-                else:
-                    self._hs = True
-                    self._f()
-                    self._ap.connection_made(self._wrapper)
-
-            def _r(self):
-                chunks = []
-                got_eof = False
-                while True:
-                    try:
-                        d = self._sslobj.read(65536)
-                    except ssl_module.SSLWantReadError:
-                        break
-                    except ssl_module.SSLEOFError:
-                        # Peer sent close_notify
-                        got_eof = True
-                        break
-                    except (ssl_module.SSLSyscallError, ssl_module.SSLError):
-                        got_eof = True
-                        break
-                    if not d:
-                        got_eof = True
-                        break
-                    chunks.append(d)
-                if chunks:
-                    self._ap.data_received(b"".join(chunks))
-                if (
-                    getattr(self, "_write_wants_read", False)
-                    and hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                ):
-                    self._write_wants_read = False
-                    self._wrapper._flush_write_buffer()
-                    self._f()
-                    if self._wrapper._closing and not self._wrapper._write_buffer:
-                        self._wrapper._start_shutdown()
-                if got_eof:
-                    try:
-                        self._ap.eof_received()
-                    except Exception:
-                        logger.exception(
-                            "Unhandled exception in app_protocol.eof_received"
-                        )
-                    if hasattr(self, "_wrapper"):
-                        self._wrapper._start_shutdown()
-
-            def _f(self):
-                d = self._outgoing.read()
-                if d:
-                    self._raw_t.write(d)
+        def make_ssl_protocol():
+            return _SSLProtocol(
+                self,
+                ssl_module,
+                protocol_factory=protocol_factory,
+                sslcontext=sslcontext,
+                server_side=True,
+                handshake_timeout=ssl_handshake_timeout,
+                shutdown_timeout=ssl_shutdown_timeout,
+                call_app_connection_made=True,
+            )
 
         kwargs = {}
         if family:
@@ -1495,7 +1361,7 @@ class Loop(_Loop):
             kwargs["dns_timeout"] = dns_timeout
         srvs = await _Loop.create_server(
             self,
-            SSP,
+            make_ssl_protocol,
             host,
             port,
             backlog=backlog,
@@ -1575,9 +1441,9 @@ class Loop(_Loop):
         ssl_handshake_timeout: float | None = None,
         ssl_shutdown_timeout: float | None = None,
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
-        self_loop = self
         import ssl as ssl_module
 
+        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
         sslcontext = ssl
         sni = server_hostname or None
 
@@ -1593,194 +1459,36 @@ class Loop(_Loop):
         waiter = self.create_future()
         app_protocol = protocol_factory()
         wrapper_holder: list[Any] = [None]
+        handshake_timeout = (
+            ssl_handshake_timeout if ssl_handshake_timeout is not None else 60.0
+        )
+        ssl_protocol = _SSLProtocol(
+            self,
+            ssl_module,
+            app_protocol=app_protocol,
+            sslobj=sslobj,
+            incoming=incoming,
+            outgoing=outgoing,
+            waiter=waiter,
+            wrapper_holder=wrapper_holder,
+            handshake_timeout=handshake_timeout,
+            shutdown_timeout=ssl_shutdown_timeout,
+            call_app_connection_made=True,
+        )
 
-        class SP(asyncio.BufferedProtocol):
-            def __init__(self):
-                self._buf = bytearray(65536)
-                self._view = memoryview(self._buf)
-                self._hs = False
-                self._sslobj = sslobj
-                self._incoming = incoming
-                self._outgoing = outgoing
-                self._ap = app_protocol
-                self._ssl_writing_paused = False
-                self._app_connected = False
-                self._connection_lost_called = False
-
-            def get_buffer(self, n):
-                return self._view[:n]
-
-            def buffer_updated(self, n):
-                if self._incoming is None:
-                    return
-                self._incoming.write(self._buf[:n])
-                if hasattr(self, "_wrapper") and self._wrapper._closing:
-                    self._wrapper._start_shutdown()
-                elif not self._hs:
-                    self._h()
-                else:
-                    self._r()
-
-            def connection_made(self, t):
-                self._raw_t = t
-                self._wrapper = _SSLTransportWrapper(
-                    self,
-                    t,
-                    ssl_module,
-                    shutdown_timeout=ssl_shutdown_timeout,
-                    loop=self_loop,
-                )
-                wrapper_holder[0] = self._wrapper
-                self._h()
-
-            def connection_lost(self, e):
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    if self._wrapper._shutdown_timeout_handle is not None:
-                        self._wrapper._shutdown_timeout_handle.cancel()
-                        self._wrapper._shutdown_timeout_handle = None
-                if not waiter.done():
-                    exc = e() if isinstance(e, type) else e
-                    waiter.set_exception(
-                        exc or ConnectionResetError("TLS handshake failed")
-                    )
-                if self._app_connected and not self._connection_lost_called:
-                    self._connection_lost_called = True
-                    try:
-                        self._ap.connection_lost(e)
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-                # Release references that would keep the SSLContext
-                # alive after the connection is fully closed (so the
-                # caller can drop the only remaining strong reference
-                # without keeping the SSLContext alive).
-                self._sslobj = None
-                self._incoming = None
-                self._outgoing = None
-
-            def eof_received(self):
-                if not self._hs:
-                    if not waiter.done():
-                        waiter.set_exception(
-                            ConnectionResetError("TLS handshake failed")
-                        )
-                    return False
-                if not self._app_connected:
-                    return False
-                try:
-                    return self._ap.eof_received()
-                except Exception:
-                    return False
-
-            def pause_writing(self):
-                # Pause SSL layer writing - this is called when the transport's
-                # write buffer exceeds the high-water mark
-                self._ssl_writing_paused = True
-                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
-                    try:
-                        self._ap.pause_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def resume_writing(self):
-                # Resume SSL layer writing - this is called when the transport's
-                # write buffer drains below the low-water mark
-                self._ssl_writing_paused = False
-                self._write_wants_write = False
-                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
-                # the application protocol so any synchronous write() inside
-                # resume_writing() cannot bypass older queued bytes.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
-                if (
-                    hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                    and self._wrapper._closing
-                    and not self._wrapper._write_buffer
-                ):
-                    self._wrapper._start_shutdown()
-                    return
-                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
-                    try:
-                        self._ap.resume_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def _h(self):
-                try:
-                    self._sslobj.do_handshake()
-                except ssl_module.SSLWantReadError:
-                    self._f()
-                except ssl_module.SSLWantWriteError:
-                    self._f()
-                except Exception as exc:
-                    if not waiter.done():
-                        waiter.set_exception(exc)
-                else:
-                    self._hs = True
-                    if not waiter.done():
-                        waiter.set_result(None)
-                    self._f()
-                    self._app_connected = True
-                    app_protocol.connection_made(self._wrapper)
-
-            def _r(self):
-                chunks = []
-                got_eof = False
-                while True:
-                    try:
-                        d = self._sslobj.read(65536)
-                    except ssl_module.SSLWantReadError:
-                        break
-                    except ssl_module.SSLEOFError:
-                        # Peer sent close_notify
-                        got_eof = True
-                        break
-                    except (ssl_module.SSLSyscallError, ssl_module.SSLError):
-                        got_eof = True
-                        break
-                    if not d:
-                        got_eof = True
-                        break
-                    chunks.append(d)
-                if chunks:
-                    app_protocol.data_received(b"".join(chunks))
-                if (
-                    getattr(self, "_write_wants_read", False)
-                    and hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                ):
-                    self._write_wants_read = False
-                    self._wrapper._flush_write_buffer()
-                    self._f()
-                    if self._wrapper._closing and not self._wrapper._write_buffer:
-                        self._wrapper._start_shutdown()
-                if got_eof:
-                    try:
-                        app_protocol.eof_received()
-                    except Exception:
-                        logger.exception(
-                            "Unhandled exception in app_protocol.eof_received"
-                        )
-                    if hasattr(self, "_wrapper"):
-                        self._wrapper._start_shutdown()
-
-            def _f(self):
-                d = self._outgoing.read()
-                if d:
-                    self._raw_t.write(d)
+        def make_ssl_protocol():
+            return ssl_protocol
 
         transport, _ = await _Loop.create_unix_connection(
             self,
-            SP,
+            make_ssl_protocol,
             path,
         )
 
         try:
-            # BUG-74: Use the configurable ssl_handshake_timeout
-            # instead of hardcoded 60s. Default to 60s if None.
-            await asyncio.wait_for(waiter, timeout=ssl_handshake_timeout or 60)
+            await waiter
         except BaseException:
+            ssl_protocol._cancel_handshake_timeout()
             transport.close()
             raise
 
@@ -1803,6 +1511,7 @@ class Loop(_Loop):
                 path,
                 backlog=backlog,
                 ssl=ssl,
+                ssl_handshake_timeout=ssl_handshake_timeout,
                 ssl_shutdown_timeout=ssl_shutdown_timeout,
                 start_serving=start_serving,
             )
@@ -1823,133 +1532,30 @@ class Loop(_Loop):
         *,
         backlog: int,
         ssl: Any,
+        ssl_handshake_timeout: float | None = None,
         ssl_shutdown_timeout: float | None = None,
         start_serving: bool = True,
     ) -> "Server":
-        self_loop = self
         import ssl as ssl_module
 
+        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
         sslcontext = ssl
 
-        class SSP(asyncio.BufferedProtocol):
-            def __init__(self):
-                self._buf = bytearray(65536)
-                self._view = memoryview(self._buf)
-                self._hs = False
-                incoming = ssl_module.MemoryBIO()
-                outgoing = ssl_module.MemoryBIO()
-                self._sslobj = sslcontext.wrap_bio(
-                    incoming,
-                    outgoing,
-                    server_side=True,
-                )
-                self._incoming = incoming
-                self._outgoing = outgoing
-
-            def get_buffer(self, n):
-                return self._view[:n]
-
-            def buffer_updated(self, n):
-                self._incoming.write(self._buf[:n])
-                if not self._hs:
-                    self._h()
-                else:
-                    self._r()
-
-            def connection_made(self, t):
-                self._raw_t = t
-                self._ap = protocol_factory()
-                self._wrapper = _SSLTransportWrapper(
-                    self,
-                    self._raw_t,
-                    ssl_module,
-                    shutdown_timeout=ssl_shutdown_timeout,
-                    loop=self_loop,
-                )
-                self._h()
-
-            def connection_lost(self, e):
-                self._ap.connection_lost(e)
-
-            def eof_received(self):
-                self._ap.eof_received()
-                return False
-
-            def pause_writing(self):
-                self._ssl_writing_paused = True
-                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
-                    try:
-                        self._ap.pause_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def resume_writing(self):
-                self._ssl_writing_paused = False
-                self._write_wants_write = False
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
-                if (
-                    hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                    and self._wrapper._closing
-                    and not self._wrapper._write_buffer
-                ):
-                    self._wrapper._start_shutdown()
-                    return
-                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
-                    try:
-                        self._ap.resume_writing()
-                    except Exception:
-                        logger.exception("Unhandled exception in event loop callback")
-
-            def _h(self):
-                try:
-                    self._sslobj.do_handshake()
-                except ssl_module.SSLWantReadError:
-                    self._f()
-                except ssl_module.SSLWantWriteError:
-                    self._f()
-                except Exception:
-                    logger.exception(
-                        "Unhandled exception during SSL handshake in SSLProtocolTransport"
-                    )
-                    self._raw_t.close()
-                else:
-                    self._hs = True
-                    self._f()
-                    self._ap.connection_made(self._wrapper)
-
-            def _r(self):
-                while True:
-                    try:
-                        d = self._sslobj.read(65536)
-                    except ssl_module.SSLWantReadError:
-                        break
-                    except (ssl_module.SSLSyscallError, ssl_module.SSLError):
-                        break
-                    if not d:
-                        break
-                    self._ap.data_received(d)
-                if (
-                    getattr(self, "_write_wants_read", False)
-                    and hasattr(self, "_wrapper")
-                    and self._wrapper is not None
-                ):
-                    self._write_wants_read = False
-                    self._wrapper._flush_write_buffer()
-                    self._f()
-                    if self._wrapper._closing and not self._wrapper._write_buffer:
-                        self._wrapper._start_shutdown()
-
-            def _f(self):
-                d = self._outgoing.read()
-                if d:
-                    self._raw_t.write(d)
+        def make_ssl_protocol():
+            return _SSLProtocol(
+                self,
+                ssl_module,
+                protocol_factory=protocol_factory,
+                sslcontext=sslcontext,
+                server_side=True,
+                handshake_timeout=ssl_handshake_timeout,
+                shutdown_timeout=ssl_shutdown_timeout,
+                call_app_connection_made=True,
+            )
 
         srv = await _Loop.create_unix_server(
             self,
-            SSP,
+            make_ssl_protocol,
             path,
             backlog=backlog,
             start_serving=start_serving,
