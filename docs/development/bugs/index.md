@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 476 |
-| Open | 7 |
+| Fixed | 477 |
+| Open | 6 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -529,7 +529,7 @@ Sorted by bug number. See individual bug files for details.
 | [491](491.md) | `create_unix_server` double-decrefs server if `set_future_exception` fails | Low | Fixed |
 | [492](492.md) | Datagram `get_extra_info` ignores caller default on closed/failed fd and takes unneeded owned None | Low | Fixed |
 | [493](493.md) | Missing loop thread/fork guards in several Loop entry points | Low | Fixed |
-| [494](494.md) | `IO.init` leaks `fixed_file_free` storage on `register_files_update` failure | Low | Open |
+| [494](494.md) | `IO.init` leaks `fixed_file_free` storage on `register_files_update` failure | Low | Fixed |
 | [495](495.md) | Five duplicated SSL protocol state machines have diverged fixes | Medium | Fixed |
 | [496](496.md) | Test-only Python pipe bridge, dispatch helpers, and legacy PseudoSocket | Low | Open |
 | [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Open |

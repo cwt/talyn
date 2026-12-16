@@ -430,6 +430,9 @@ pub fn init(self: *IO, loop: *Loop, allocator: std.mem.Allocator) !void {
     @memset(self.fixed_file_table[0..], -1);
 
     self.fixed_file_free = .empty;
+    // BUG-494: Unwind fixed_file_free backing storage if any subsequent init
+    // step (ensureTotalCapacity, register_files_update, buffer_pool.init) fails.
+    errdefer self.fixed_file_free.deinit(allocator);
     try self.fixed_file_free.ensureTotalCapacity(allocator, nr_files - 1);
     for (1..nr_files) |i| {
         try self.fixed_file_free.append(allocator, @intCast(i));
@@ -943,4 +946,22 @@ test "BUG-364: free() reports capacity once slots are recycled into the free lis
     // node allocation every 1024 operations.
     set.free_count = TotalTasksItems - 1;
     try std.testing.expectEqual(true, set.free());
+}
+
+test "BUG-494: IO.init unwinds fixed_file_free and all allocations on OOM without leaking" {
+    const testing = std.testing;
+    // Fail at each allocation point in IO.init (busy_sets node, blocking_ready_tasks,
+    // fixed_file_table, fixed_file_free, buffer_pool.init slabs/iovecs) and verify
+    // testing.allocator reports zero leaks on unwind.
+    for (0..6) |fail_idx| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        var loop_stub: Loop = undefined;
+        loop_stub.allocator = failing.allocator();
+        var io: IO = .{};
+        if (io.init(&loop_stub, failing.allocator())) |_| {
+            io.deinit();
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
