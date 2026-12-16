@@ -38,12 +38,9 @@ pub const StreamServerObject = extern struct {
     pub fn deinit(self: *StreamServerObject) void {
         self.closed = true;
         self.serving = false;
-        python_c.py_xdecref(self.loop);
-        self.loop = null;
-        python_c.py_xdecref(self.protocol_factory);
-        self.protocol_factory = null;
-        python_c.py_xdecref(self.server_ref);
-        self.server_ref = null;
+        python_c.py_decref_and_set_null(&self.loop);
+        python_c.py_decref_and_set_null(&self.protocol_factory);
+        python_c.py_decref_and_set_null(&self.server_ref);
         if (self.server_fd >= 0) {
             _ = std.os.linux.close(self.server_fd);
             self.server_fd = -1;

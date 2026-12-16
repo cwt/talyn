@@ -42,8 +42,7 @@ pub fn release(self: *Future) void {
     Callback.release_callbacks_queue(&self.callbacks_queue);
     self.callbacks_queue.deinit(self.loop.allocator);
     for (self.exceptions_queue.itemsMut()) |*exc| {
-        python_c.py_xdecref(exc.*);
-        exc.* = null;
+        python_c.py_decref_and_set_null(exc);
     }
     self.exceptions_queue.deinit(self.loop.allocator);
 }

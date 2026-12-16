@@ -89,12 +89,9 @@ pub inline fn fast_new_task(loop: *LoopObject, coro: PyObject, context: PyObject
     // Release-and-detach all three instead; the instance dealloc that
     // follows sees null fields and releases nothing twice.
     errdefer {
-        python_c.py_xdecref(instance.coro);
-        python_c.py_xdecref(instance.name);
-        python_c.py_xdecref(instance.py_context);
-        instance.coro = null;
-        instance.name = null;
-        instance.py_context = null;
+        python_c.py_decref_and_set_null(&instance.coro);
+        python_c.py_decref_and_set_null(&instance.name);
+        python_c.py_decref_and_set_null(&instance.py_context);
     }
 
     try task_schedule_coro(instance, loop);

@@ -115,14 +115,10 @@ fn subprocess_traverse(self: ?*SubprocessTransportObject, visit: python_c.visitp
 fn subprocess_clear(self: ?*SubprocessTransportObject) callconv(.c) c_int {
     const instance = self.?;
     close_pidfd(instance);
-    python_c.py_xdecref(instance.loop);
-    instance.loop = null;
-    python_c.py_xdecref(instance.protocol);
-    instance.protocol = null;
-    python_c.py_xdecref(instance.popen);
-    instance.popen = null;
-    python_c.py_xdecref(instance.returncode);
-    instance.returncode = null;
+    python_c.py_decref_and_set_null(&instance.loop);
+    python_c.py_decref_and_set_null(&instance.protocol);
+    python_c.py_decref_and_set_null(&instance.popen);
+    python_c.py_decref_and_set_null(&instance.returncode);
 
     if (python_c.has_managed_dict(@ptrCast(instance))) {
         python_c.PyObject_ClearManagedDict(@ptrCast(instance));

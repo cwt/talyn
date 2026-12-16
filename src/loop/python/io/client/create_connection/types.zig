@@ -46,12 +46,12 @@ pub const SocketCreationData = struct {
         const allocator = loop_data.allocator;
 
         if (self.future) |f| {
-            python_c.py_decref(@ptrCast(f));
             self.future = null;
+            python_c.py_decref(@ptrCast(f));
         }
         if (self.loop) |l| {
-            python_c.py_decref(@ptrCast(l));
             self.loop = null;
+            python_c.py_decref(@ptrCast(l));
         }
 
         python_c.deinitialize_object_fields(self, &.{"python_payload"});

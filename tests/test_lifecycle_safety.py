@@ -644,3 +644,44 @@ def test_bug481_import_talyn_never_lowers_rlimit_nofile() -> None:
     )
     assert proc_clamped.returncode == 0, f"stderr={proc_clamped.stderr!r}"
     assert proc_clamped.stderr == "", f"unexpected stderr={proc_clamped.stderr!r}"
+
+
+def test_bug485_reentrant_finalizer_sees_detached_pointer_on_decref() -> None:
+    """BUG-485: py_decref_and_set_null must null the field BEFORE invoking
+    Py_DecRef (Py_CLEAR semantics) so a re-entrant __del__ finalizer or GC
+    traversal never observes a dying/freed pointer or triggers double-decref."""
+    import contextvars
+
+    observed_self_in_referents: list[bool] = []
+    del_ran: list[bool] = []
+    handle_box: list = []
+
+    class ReentrantCallback:
+        def __call__(self) -> None:
+            pass
+
+        def __del__(self) -> None:
+            del_ran.append(True)
+            h = handle_box[0]
+            # Must already be detached from Handle before __del__ executes.
+            refs = gc.get_referents(h)
+            observed_self_in_referents.append(self in refs)
+            # Re-entering handle.__init__() while __del__ is running must not
+            # observe a stale py_callback pointer or double-decref `self`.
+            h.__init__(context=contextvars.copy_context())
+
+    loop = Loop()
+    try:
+        cb = ReentrantCallback()
+        h = loop.call_soon(cb)
+        handle_box.append(h)
+        # Drop our local reference so Handle holds the sole strong reference.
+        del cb
+        # Re-initializing Handle calls handle_clear -> py_decref_and_set_null,
+        # synchronously triggering ReentrantCallback.__del__.
+        h.__init__(context=contextvars.copy_context())
+        assert del_ran == [True]
+        assert observed_self_in_referents == [False]
+    finally:
+        handle_box.clear()
+        loop.close()

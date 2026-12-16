@@ -228,20 +228,11 @@ inline fn z_loop_init(self: *LoopObject, args: ?PyObject, kwargs: ?PyObject) !c_
         return error.PythonError;
     }
 
-    if (self.exception_handler) |eh| {
-        python_c.py_decref(eh);
-        self.exception_handler = null;
-    }
-    if (self.asyncio_tasks_set) |ts| {
-        python_c.py_decref(ts);
-        self.asyncio_tasks_set = null;
-    }
+    python_c.py_decref_and_set_null(&self.exception_handler);
+    python_c.py_decref_and_set_null(&self.asyncio_tasks_set);
 
     self.exception_handler = python_c.py_newref(exception_handler.?);
-    errdefer {
-        python_c.py_decref(self.exception_handler.?);
-        self.exception_handler = null;
-    }
+    errdefer python_c.py_decref_and_set_null(&self.exception_handler);
 
     const allocator = utils.gpa.allocator();
     try loop_data.init(allocator, @intCast(ready_tasks_queue_capacity));

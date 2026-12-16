@@ -184,8 +184,7 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
     var exceptions_array: ExceptionsQueueData = .empty;
     defer {
         for (exceptions_array.itemsMut()) |*exc| {
-            python_c.py_xdecref(exc.*);
-            exc.* = null;
+            python_c.py_decref_and_set_null(exc);
         }
         exceptions_array.deinit(allocator);
     }

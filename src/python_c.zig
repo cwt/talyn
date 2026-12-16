@@ -396,9 +396,11 @@ pub inline fn py_xdecref(op: ?*Python.PyObject) void {
 }
 
 pub inline fn py_decref_and_set_null(op: *?*Python.PyObject) void {
+    // BUG-485: Detach before decref (Py_CLEAR semantics) so a re-entrant
+    // finalizer (__del__) or GC traversal never observes a dying/freed pointer.
     if (op.*) |o| {
-        py_decref(o);
         op.* = null;
+        py_decref(o);
     }
 }
 
@@ -676,8 +678,8 @@ pub fn deinitialize_object_fields(object: anytype, comptime exclude_fields: []co
                         } else if (@typeInfo(data2.child) == .@"struct") {
                             if (@hasField(data2.child, "ob_base")) {
                                 if (@field(object, field_name)) |ptr| {
-                                    py_decref(@ptrCast(ptr));
                                     @field(object, field_name) = null;
+                                    py_decref(@ptrCast(ptr));
                                 }
                             } else {
                                 if (@field(object, field_name)) |ptr| {
@@ -693,8 +695,9 @@ pub fn deinitialize_object_fields(object: anytype, comptime exclude_fields: []co
             },
             .pointer => |data| {
                 if (data.child == Python.PyObject) {
-                    py_decref(@field(object, field_name));
+                    const obj = @field(object, field_name);
                     @field(object, field_name) = undefined;
+                    py_decref(obj);
                 } else if (@typeInfo(data.child) == .@"struct") {
                     if (@hasField(data.child, "ob_base")) {
                         py_decref(@ptrCast(@field(object, field_name)));
