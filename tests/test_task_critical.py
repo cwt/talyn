@@ -48,3 +48,133 @@ def test_bug372_keyboard_interrupt_in_task_stops_loop():
 
     with pytest.raises(KeyboardInterrupt):
         talyn.run(main())
+
+
+def _run_bug453_closed_loop_failure(exc_to_raise):
+    import asyncio
+    import gc
+
+    loop = talyn.Loop()
+    captured = []
+
+    class FakeLegacyFuture:
+        _asyncio_future_blocking = True
+
+        def get_loop(self):
+            return loop
+
+        def add_done_callback(self, cb):
+            captured.append(cb)
+
+        def result(self):
+            return None
+
+        def __await__(self):
+            yield self
+            return self.result()
+
+    fake_fut = FakeLegacyFuture()
+
+    async def coro():
+        await fake_fut
+        raise exc_to_raise
+
+    def noop_done(_fut):
+        return None
+
+    task = loop.create_task(coro())
+    task.add_done_callback(noop_done)
+
+    async def step_once():
+        await asyncio.sleep(0)
+
+    loop.run_until_complete(step_once())
+    assert len(captured) == 1
+    loop.close()
+
+    asyncio.events._set_running_loop(loop)
+    try:
+        with pytest.raises(RuntimeError, match="Event loop is closed") as exc_info:
+            captured[0](fake_fut)
+    finally:
+        asyncio.events._set_running_loop(None)
+
+    cause = exc_info.value.__cause__
+    assert cause is exc_to_raise
+    del exc_info
+    gc.collect()
+    # Cause must remain intact (no double-decref / UAF) and RuntimeError type
+    # must remain uncorrupted.
+    assert cause is exc_to_raise
+    assert isinstance(RuntimeError("ok"), RuntimeError)
+
+
+def test_bug453_stop_iteration_cause_ownership_and_instance():
+    import asyncio
+    import gc
+
+    loop = talyn.Loop()
+    captured = []
+
+    class FakeLegacyFuture:
+        _asyncio_future_blocking = True
+
+        def get_loop(self):
+            return loop
+
+        def add_done_callback(self, cb):
+            captured.append(cb)
+
+        def result(self):
+            raise ValueError("wake-with-throw")
+
+        def __await__(self):
+            yield self
+            return self.result()
+
+    fake_fut = FakeLegacyFuture()
+    sentinel = object()
+
+    async def coro():
+        try:
+            await fake_fut
+        except ValueError:
+            # Returning during coro.throw() raises StopIteration(sentinel)
+            # directly into failed_execution's StopIteration arm.
+            return sentinel
+
+    def noop_done(_fut):
+        return None
+
+    task = loop.create_task(coro())
+    task.add_done_callback(noop_done)
+
+    async def step_once():
+        await asyncio.sleep(0)
+
+    loop.run_until_complete(step_once())
+    assert len(captured) == 1
+    loop.close()
+
+    asyncio.events._set_running_loop(loop)
+    try:
+        with pytest.raises(RuntimeError, match="Event loop is closed") as exc_info:
+            captured[0](fake_fut)
+    finally:
+        asyncio.events._set_running_loop(None)
+
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, StopIteration)
+    assert cause.value is sentinel
+    del exc_info
+    gc.collect()
+    assert cause.value is sentinel
+    assert isinstance(RuntimeError("ok"), RuntimeError)
+
+
+def test_bug453_cancelled_error_cause_ownership_and_instance():
+    import asyncio
+
+    sentinel = asyncio.CancelledError("bug453-cancel-sentinel")
+    _run_bug453_closed_loop_failure(sentinel)
+    assert sentinel.args == ("bug453-cancel-sentinel",)

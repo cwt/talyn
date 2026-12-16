@@ -488,8 +488,12 @@ fn failed_execution(task: *Task.PythonTaskObject) !void {
         set_result(task, future_data, stop_val) catch |err| {
             utils.handle_zig_function_error(err, {});
 
-            const exc = python_c.PyErr_Occurred() orelse return error.PythonError;
-            python_c.PyException_SetCause(exc, exception);
+            // BUG-453: PyErr_Occurred() returns the exception *type*
+            // (PyTypeObject*), not the instance, and PyException_SetCause
+            // steals its cause reference (which our scope defer also drops).
+            const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
+            python_c.PyException_SetCause(exc, python_c.py_newref(exception));
+            python_c.PyErr_SetRaisedException(exc);
 
             return error.PythonError;
         };
@@ -505,8 +509,11 @@ fn failed_execution(task: *Task.PythonTaskObject) !void {
         _ = Future.Python.Cancel.future_fast_cancel(fut, future_data, null) catch |err| {
             utils.handle_zig_function_error(err, {});
 
-            const exc = python_c.PyErr_Occurred() orelse return error.PythonError;
-            python_c.PyException_SetCause(exc, exception);
+            // BUG-453: fetch the raised exception instance and pass an owned
+            // reference to PyException_SetCause (see StopIteration arm above).
+            const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
+            python_c.PyException_SetCause(exc, python_c.py_newref(exception));
+            python_c.PyErr_SetRaisedException(exc);
 
             return error.PythonError;
         };
