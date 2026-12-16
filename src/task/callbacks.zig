@@ -253,7 +253,38 @@ inline fn discard_from_asyncio_tasks_set(task: *Task.PythonTaskObject) void {
 /// and leaked forever on free-threaded builds where gc is disabled).
 /// Break it wherever the task completes.
 inline fn release_wake_up_task_callback(task: *Task.PythonTaskObject) void {
-    python_c.py_decref_and_set_null(&task.wake_up_task_callback);
+    if (task.wake_up_task_callback) |cb| {
+        task.wake_up_task_callback = null;
+        python_c.py_decref(cb);
+    }
+}
+
+/// BUG-460: Idempotent terminal task cleanup. Drops the strong reference from
+/// `loop._asyncio_tasks`, breaks the `task -> wake_up_task_callback -> task`
+/// cycle, and clears `py_context` and `fut_waiter` (nulling pointers before
+/// decref so reentrant destructors or GC never observe stale pointers).
+inline fn finalize_task_resources(task: *Task.PythonTaskObject) void {
+    discard_from_asyncio_tasks_set(task);
+    release_wake_up_task_callback(task);
+    if (task.py_context) |ctx| {
+        task.py_context = null;
+        python_c.py_decref(ctx);
+    }
+    if (task.fut_waiter) |w| {
+        task.fut_waiter = null;
+        python_c.py_decref(w);
+    }
+}
+
+/// Same as `finalize_task_resources`, preserving any active Python exception
+/// on the thread state so C-API calls inside cleanup never execute with a
+/// pending exception set.
+inline fn finalize_task_resources_preserving_exc(task: *Task.PythonTaskObject) void {
+    const saved_exc = python_c.PyErr_GetRaisedException();
+    finalize_task_resources(task);
+    if (saved_exc) |exc| {
+        python_c.PyErr_SetRaisedException(exc);
+    }
 }
 
 inline fn set_result(task: *Task.PythonTaskObject, future_data: *Future, result: PyObject) !void {
@@ -262,16 +293,7 @@ inline fn set_result(task: *Task.PythonTaskObject, future_data: *Future, result:
     } else {
         try Future.Python.Result.future_fast_set_result(future_data, result);
     }
-    discard_from_asyncio_tasks_set(task);
-    release_wake_up_task_callback(task);
-    if (task.py_context) |ctx| {
-        python_c.py_decref(ctx);
-        task.py_context = null;
-    }
-    if (task.fut_waiter) |w| {
-        python_c.py_decref(w);
-        task.fut_waiter = null;
-    }
+    finalize_task_resources(task);
 }
 
 fn create_new_py_exception_and_add_event(loop: *Loop, allocator: std.mem.Allocator, comptime fmt: []const u8, task: *Task.PythonTaskObject, result: PyObject) !void {
@@ -517,30 +539,12 @@ fn failed_execution(task: *Task.PythonTaskObject) !void {
 
             return error.PythonError;
         };
-        discard_from_asyncio_tasks_set(task);
-        release_wake_up_task_callback(task);
-        if (task.py_context) |ctx| {
-            python_c.py_decref(ctx);
-            task.py_context = null;
-        }
-        if (task.fut_waiter) |w| {
-            python_c.py_decref(w);
-            task.fut_waiter = null;
-        }
+        finalize_task_resources(task);
         return;
     }
 
     try Future.Python.Result.future_fast_set_exception(fut, future_data, exception);
-    discard_from_asyncio_tasks_set(task);
-    release_wake_up_task_callback(task);
-    if (task.py_context) |ctx| {
-        python_c.py_decref(ctx);
-        task.py_context = null;
-    }
-    if (task.fut_waiter) |w| {
-        python_c.py_decref(w);
-        task.fut_waiter = null;
-    }
+    finalize_task_resources(task);
 
     if (exc_match(exception, python_c.PyExc_SystemExit) > 0 or
         exc_match(exception, python_c.PyExc_KeyboardInterrupt) > 0)
@@ -660,6 +664,7 @@ pub fn execute_task_throw(data: *const CallbackManager.CallbackData) !void {
         // the task's stored exception without trying to throw into the
         // coroutine (the loop infrastructure may already be deinitialized).
         const exception = task.exception orelse {
+            finalize_task_resources(task);
             python_c.py_decref(@ptrCast(task));
             return;
         };
@@ -671,7 +676,11 @@ pub fn execute_task_throw(data: *const CallbackManager.CallbackData) !void {
         // PythonTaskObject whenever future_fast_set_exception failed during
         // the loop-shutdown drain (call_done_callbacks refuses once
         // !loop.initialized, or the future is already resolved).
-        try Future.Python.Result.future_fast_set_exception(&task.fut, fut, exception);
+        Future.Python.Result.future_fast_set_exception(&task.fut, fut, exception) catch |err| {
+            finalize_task_resources_preserving_exc(task);
+            return err;
+        };
+        finalize_task_resources(task);
         python_c.py_decref(@ptrCast(task));
         return;
     }
@@ -687,6 +696,7 @@ pub fn execute_task_throw(data: *const CallbackManager.CallbackData) !void {
             if (python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_KeyboardInterrupt) > 0 or
                 python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_SystemExit) > 0)
             {
+                finalize_task_resources_preserving_exc(task);
                 return error.PythonError;
             }
         }
@@ -696,12 +706,18 @@ pub fn execute_task_throw(data: *const CallbackManager.CallbackData) !void {
         // here double-freed the task. Only the set_exception-success
         // fall-through (which returns success, so no cleanup runs) keeps
         // its self-release.
-        const exc = python_c.PyErr_GetRaisedException() orelse
+        const exc = python_c.PyErr_GetRaisedException() orelse {
+            finalize_task_resources(task);
             return error.PythonError;
+        };
         defer python_c.py_decref(exc);
 
         const fut = utils.get_data_ptr(Future, &task.fut);
-        try Future.Python.Result.future_fast_set_exception(&task.fut, fut, exc);
+        Future.Python.Result.future_fast_set_exception(&task.fut, fut, exc) catch |set_err| {
+            finalize_task_resources_preserving_exc(task);
+            return set_err;
+        };
+        finalize_task_resources(task);
         python_c.py_decref(@ptrCast(task));
     };
 }
@@ -771,6 +787,7 @@ pub fn execute_task_send(data: *const CallbackManager.CallbackData) !void {
         if (future_data.status == .pending) {
             future_data.status = .canceled;
         }
+        finalize_task_resources(task);
         python_c.py_decref(@ptrCast(task));
         return;
     }
@@ -782,6 +799,7 @@ pub fn execute_task_send(data: *const CallbackManager.CallbackData) !void {
             if (python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_KeyboardInterrupt) > 0 or
                 python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_SystemExit) > 0)
             {
+                finalize_task_resources_preserving_exc(task);
                 return error.PythonError;
             }
         }
@@ -789,12 +807,18 @@ pub fn execute_task_send(data: *const CallbackManager.CallbackData) !void {
         // BUG-273: mirror of execute_task_throw - error exits must rely on
         // the executor's cleanup_task for the dispatch-owned reference;
         // only the success fall-through self-releases.
-        const exc = python_c.PyErr_GetRaisedException() orelse
+        const exc = python_c.PyErr_GetRaisedException() orelse {
+            finalize_task_resources(task);
             return error.PythonError;
+        };
         defer python_c.py_decref(exc);
 
         const fut = utils.get_data_ptr(Future, &task.fut);
-        try Future.Python.Result.future_fast_set_exception(&task.fut, fut, exc);
+        Future.Python.Result.future_fast_set_exception(&task.fut, fut, exc) catch |set_err| {
+            finalize_task_resources_preserving_exc(task);
+            return set_err;
+        };
+        finalize_task_resources(task);
         python_c.py_decref(@ptrCast(task));
     };
 }
@@ -818,18 +842,26 @@ fn wakeup_task(fut: ?*Future.Python.FutureObject, ptr: ?*anyopaque) !void {
                 if (python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_KeyboardInterrupt) > 0 or
                     python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_SystemExit) > 0)
                 {
+                    finalize_task_resources_preserving_exc(task);
                     return error.PythonError;
                 }
             }
 
-            const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
-            // BUG-372: both wakeup_task catch blocks lacked the releease
+            const exc = python_c.PyErr_GetRaisedException() orelse {
+                finalize_task_resources(task);
+                return error.PythonError;
+            };
+            // BUG-372: both wakeup_task catch blocks lacked the release
             // of the fetch reference (the two executor hooks own one via
             // defer).
             defer python_c.py_decref(exc);
 
             const future_data = utils.get_data_ptr(Future, &task.fut);
-            try Future.Python.Result.future_fast_set_exception(&task.fut, future_data, exc);
+            Future.Python.Result.future_fast_set_exception(&task.fut, future_data, exc) catch |set_err| {
+                finalize_task_resources_preserving_exc(task);
+                return set_err;
+            };
+            finalize_task_resources(task);
             python_c.py_decref(@ptrCast(task));
         };
         return;
@@ -843,18 +875,26 @@ fn wakeup_task(fut: ?*Future.Python.FutureObject, ptr: ?*anyopaque) !void {
             if (python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_KeyboardInterrupt) > 0 or
                 python_c.PyErr_GivenExceptionMatches(t, python_c.PyExc_SystemExit) > 0)
             {
+                finalize_task_resources_preserving_exc(task);
                 return error.PythonError;
             }
         }
 
-        const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
+        const exc = python_c.PyErr_GetRaisedException() orelse {
+            finalize_task_resources(task);
+            return error.PythonError;
+        };
         // BUG-372: both wakeup_task catch blocks lacked the release of
         // the fetch reference (the two executor hooks own one via
         // defer).
         defer python_c.py_decref(exc);
 
         const future_data = utils.get_data_ptr(Future, &task.fut);
-        try Future.Python.Result.future_fast_set_exception(&task.fut, future_data, exc);
+        Future.Python.Result.future_fast_set_exception(&task.fut, future_data, exc) catch |set_err| {
+            finalize_task_resources_preserving_exc(task);
+            return set_err;
+        };
+        finalize_task_resources(task);
         python_c.py_decref(@ptrCast(task));
     };
 }

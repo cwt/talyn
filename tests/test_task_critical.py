@@ -178,3 +178,111 @@ def test_bug453_cancelled_error_cause_ownership_and_instance():
     sentinel = asyncio.CancelledError("bug453-cancel-sentinel")
     _run_bug453_closed_loop_failure(sentinel)
     assert sentinel.args == ("bug453-cancel-sentinel",)
+
+
+class _BadYieldAwaitable:
+    def __await__(self):
+        yield object()
+
+
+class _FalseBlockingAwaitable:
+    _asyncio_future_blocking = False
+
+    def __await__(self):
+        yield self
+
+
+def test_bug460_outer_error_paths_release_task_and_context():
+    """BUG-460: tasks failing via outer error handlers in execute_task_send,
+    execute_task_throw, and wakeup_task (both send and throw) must be discarded
+    from _asyncio_tasks and release their context/waiter/wakeup-callback refs."""
+    import asyncio
+    import gc
+    import weakref
+
+    loop = talyn.Loop()
+    try:
+        # 1. execute_task_send outer catch (initial step yields bad awaitable)
+        async def bad_send():
+            await _BadYieldAwaitable()
+
+        t1 = loop.create_task(bad_send())
+        ref1 = weakref.ref(t1)
+        with pytest.raises(AttributeError):
+            loop.run_until_complete(t1)
+        del t1
+        gc.collect()
+        assert ref1() is None
+
+        # 2. execute_task_throw outer catch (RuntimeError thrown in, caught, then bad yield)
+        async def bad_throw():
+            try:
+                await _FalseBlockingAwaitable()
+            except RuntimeError:
+                await _BadYieldAwaitable()
+
+        t2 = loop.create_task(bad_throw())
+        ref2 = weakref.ref(t2)
+        with pytest.raises(AttributeError):
+            loop.run_until_complete(t2)
+        del t2
+        gc.collect()
+        assert ref2() is None
+
+        # 3. wakeup_task -> _execute_task_send outer catch
+        fut3 = loop.create_future()
+
+        async def bad_wakeup_send():
+            await fut3
+            await _BadYieldAwaitable()
+
+        t3 = loop.create_task(bad_wakeup_send())
+        ref3 = weakref.ref(t3)
+        loop.call_soon(fut3.set_result, None)
+        with pytest.raises(AttributeError):
+            loop.run_until_complete(t3)
+        del t3, fut3
+        gc.collect()
+        assert ref3() is None
+
+        # 4. wakeup_task -> _execute_task_throw outer catch
+        fut4 = loop.create_future()
+
+        async def bad_wakeup_throw():
+            try:
+                await fut4
+            except ValueError:
+                await _BadYieldAwaitable()
+
+        t4 = loop.create_task(bad_wakeup_throw())
+        ref4 = weakref.ref(t4)
+        loop.call_soon(fut4.set_exception, ValueError("trigger throw"))
+        with pytest.raises(AttributeError):
+            loop.run_until_complete(t4)
+        del t4, fut4
+        gc.collect()
+        assert ref4() is None
+
+        assert len(asyncio.all_tasks(loop)) == 0
+    finally:
+        loop.close()
+
+
+def test_bug460_cancelled_ready_task_on_loop_close_released():
+    """BUG-460: tasks cancelled during loop.close() ready-queue drain must be
+    removed from _asyncio_tasks so they are reclaimable while loop stays alive."""
+    import gc
+    import weakref
+
+    loop = talyn.Loop()
+
+    async def never_started():
+        return 1
+
+    task = loop.create_task(never_started())
+    task_ref = weakref.ref(task)
+    loop.close()
+
+    del task
+    gc.collect()
+    assert task_ref() is None
