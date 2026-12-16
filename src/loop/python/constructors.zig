@@ -178,19 +178,10 @@ fn traverse_hooks(hooks: *Loop.HooksList, visit: python_c.visitproc, arg: ?*anyo
     var node = hooks.first;
     while (node) |n| {
         const cb = n.data;
+        // BUG-457: Traverse only owned refs via cb.data.traverse().
         if (cb.data.traverse()) |t| {
             const vret = t(cb.data.user_data, @ptrCast(@constCast(visit)), arg);
             if (vret != 0) return vret;
-        }
-
-        if (cb.data.module_ptr()) |mod| {
-            const vret1 = visit.?(@ptrCast(mod), arg);
-            if (vret1 != 0) return vret1;
-        }
-
-        if (cb.data.callback_ptr()) |cp| {
-            const vret2 = visit.?(@ptrCast(cp), arg);
-            if (vret2 != 0) return vret2;
         }
         node = n.next;
     }

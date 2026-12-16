@@ -294,18 +294,13 @@ pub const DynamicRingBuffer = struct {
             if (self.executed[idx].load(.acquire)) continue;
 
             const callback = &self.callbacks[idx];
+            // BUG-457: Traverse only via callback.data.traverse(), which visits
+            // owned Python references. module_ptr and callback_ptr are borrowed
+            // debug/error-context aliases; visiting them over-decrements gc_refs
+            // and can cause cyclic GC to tp_clear a live Loop.
             if (callback.data.traverse()) |t| {
                 const vret = t(callback.data.user_data, @ptrCast(@constCast(visit)), arg);
                 if (vret != 0) return vret;
-            }
-
-            if (callback.data.module_ptr()) |mod| {
-                const vret1 = visit.?(@ptrCast(mod), arg);
-                if (vret1 != 0) return vret1;
-            }
-            if (callback.data.callback_ptr()) |cp| {
-                const vret2 = visit.?(@ptrCast(cp), arg);
-                if (vret2 != 0) return vret2;
             }
         }
         return 0;
@@ -579,6 +574,11 @@ fn mock_visit(obj: ?*python_c.PyObject, arg: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
+fn mock_traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+    const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr.?));
+    return visit.?(@ptrCast(@alignCast(ptr.?)), arg);
+}
+
 test "DynamicRingBuffer traverse" {
     var rb: DynamicRingBuffer = undefined;
     try rb.init(std.testing.allocator, 4);
@@ -590,13 +590,13 @@ test "DynamicRingBuffer traverse" {
     var payload = PythonPayload{
         .module_ptr = @ptrCast(&dummy_obj),
         .callback_ptr = null,
-        .traverse = null,
+        .traverse = &mock_traverse,
     };
 
     const callback = Callback{
         .func = &test_callback,
         .cleanup = null,
-        .data = CallbackData.init_python(null, &payload),
+        .data = CallbackData.init_python(&dummy_obj, &payload),
     };
 
     try rb.push(callback);

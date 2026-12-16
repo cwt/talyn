@@ -153,8 +153,19 @@ pub fn traverse_python_generic_callback(ptr: ?*anyopaque, visit_ptr: ?*anyopaque
 pub fn handle_traverse(self: ?*PythonHandleObject, visit: python_c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
     const instance = self.?;
 
-    const vret = python_c.py_visit(instance, visit, arg);
-    if (vret != 0) return vret;
+    // BUG-457: Traverse only fields owned by PythonHandleObject. Generic
+    // py_visit() recursed into embedded `python_payload`, double-visiting
+    // `py_callback` via borrowed `callback_ptr` and visiting the unowned
+    // `LoopObject` via `module_ptr`, corrupting gc_refs and dereferencing
+    // freed pointers after handle_clear or loop destruction.
+    if (instance.contextvars) |ctx| {
+        const vret = visit.?(ctx, arg);
+        if (vret != 0) return vret;
+    }
+    if (instance.py_callback) |cb| {
+        const vret = visit.?(cb, arg);
+        if (vret != 0) return vret;
+    }
 
     if (instance.py_callback_args) |args_ptr| {
         for (args_ptr[0..instance.py_callback_len]) |arg_item| {
@@ -169,6 +180,11 @@ pub fn handle_traverse(self: ?*PythonHandleObject, visit: python_c.visitproc, ar
 pub fn handle_clear(self: ?*PythonHandleObject) callconv(.c) c_int {
     const instance = self orelse return 0;
     instance.state = STATE_CANCELLED;
+    // BUG-457: Clear borrowed payload pointers before releasing the backing
+    // objects so queue/IO traversal and debug-mode dispatch never read freed
+    // pointers.
+    instance.python_payload.module_ptr = null;
+    instance.python_payload.callback_ptr = null;
     python_c.py_decref_and_set_null(&instance.contextvars);
     python_c.py_decref_and_set_null(&instance.py_callback);
 

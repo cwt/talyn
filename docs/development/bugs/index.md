@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 438 |
-| Open | 45 |
+| Fixed | 439 |
+| Open | 44 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -492,7 +492,7 @@ Sorted by bug number. See individual bug files for details.
 | [454](454.md) | `execute_hooks` use-after-free when a hook cancels a later hook | Critical | Fixed |
 | [455](455.md) | Generic `tp_new` leaves fd sentinel 0 in StreamServer and SubprocessTransport | Critical | Fixed |
 | [456](456.md) | `create_socket_connection` uses future after creation-data deinit | Critical | Fixed |
-| [457](457.md) | Handle GC traversal visits stale `python_payload` pointers after clear | Critical | Open |
+| [457](457.md) | Handle GC traversal visits stale `python_payload` pointers after clear | Critical | Fixed |
 | [458](458.md) | Pre-park CQE drain overwrites full completion batches | High | Open |
 | [459](459.md) | Hook callback exceptions leave live Python exception on thread state | High | Open |
 | [460](460.md) | Task cleanup skipped on outer error completion paths | High | Open |

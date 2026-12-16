@@ -298,18 +298,9 @@ pub fn traverse(self: *const UnixSignals, visit: python_c.visitproc, arg: ?*anyo
 fn traverse_btree_node(node: anytype, visit: python_c.visitproc, arg: ?*anyopaque) i32 {
     const nkeys = node.nkeys;
     for (node.values[0..nkeys]) |*cb| {
+        // BUG-457: Traverse only owned refs via cb.data.traverse().
         if (cb.data.traverse()) |t| {
             const vret = t(cb.data.user_data, @ptrCast(@constCast(visit)), arg);
-            if (vret != 0) return vret;
-        }
-
-        if (cb.data.module_ptr()) |mp| {
-            const vret = visit.?(@ptrCast(mp), arg);
-            if (vret != 0) return vret;
-        }
-
-        if (cb.data.callback_ptr()) |cp| {
-            const vret = visit.?(@ptrCast(cp), arg);
             if (vret != 0) return vret;
         }
     }

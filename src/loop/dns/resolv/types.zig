@@ -257,16 +257,9 @@ pub const ControlData = struct {
 
     pub fn traverse(self: *const ControlData, visit: python_c.visitproc, arg: ?*anyopaque) c_int {
         for (self.user_callbacks.items) |*v| {
+            // BUG-457: Traverse only owned refs via v.data.traverse().
             if (v.data.traverse()) |t| {
                 const vret = t(v.data.user_data, @ptrCast(@constCast(visit)), arg);
-                if (vret != 0) return vret;
-            }
-            if (v.data.module_ptr()) |mod| {
-                const vret = visit.?(@ptrCast(mod), arg);
-                if (vret != 0) return vret;
-            }
-            if (v.data.callback_ptr()) |cp| {
-                const vret = visit.?(@ptrCast(cp), arg);
                 if (vret != 0) return vret;
             }
         }

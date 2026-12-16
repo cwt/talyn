@@ -306,18 +306,12 @@ pub const BlockingTasksSet = struct {
         for (self.task_data_pool[0..current_index]) |*task| {
             switch (task.data) {
                 .callback => |*cb| {
+                    // BUG-457: Traverse only owned refs via cb.data.traverse();
+                    // module_ptr/callback_ptr are borrowed aliases (visiting
+                    // borrowed LoopObject over-decrements loop.gc_refs).
                     if (cb.data.traverse()) |t| {
                         const vret = t(cb.data.user_data, @ptrCast(@constCast(visit)), arg);
                         if (vret != 0) return vret;
-                    }
-
-                    if (cb.data.module_ptr()) |mod| {
-                        const vret1 = visit.?(@ptrCast(mod), arg);
-                        if (vret1 != 0) return vret1;
-                    }
-                    if (cb.data.callback_ptr()) |cp| {
-                        const vret2 = visit.?(@ptrCast(cp), arg);
-                        if (vret2 != 0) return vret2;
                     }
                 },
                 .none => {},

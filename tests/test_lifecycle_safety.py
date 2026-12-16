@@ -271,3 +271,55 @@ def test_bug455_bare_streamserver_and_subprocess_transport_preserve_stdin() -> N
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_bug457_handle_gc_traverse_no_stale_or_borrowed_payload_refs() -> None:
+    """BUG-457: Handle/TimerHandle tp_traverse must visit only owned fields
+    (never borrowed python_payload pointers) and handle_clear must null payload
+    pointers before freeing the callback."""
+    import contextvars
+    import weakref
+
+    class CallableObj:
+        def __call__(self):
+            return None
+
+    loop = Loop()
+    loop.set_debug(True)
+    cb1 = CallableObj()
+    cb2 = CallableObj()
+    cb1_ref = weakref.ref(cb1)
+    loop_ref = weakref.ref(loop)
+
+    h = loop.call_soon(cb1)
+    th = loop.call_later(10.0, cb2)
+
+    h_refs = gc.get_referents(h)
+    th_refs = gc.get_referents(th)
+    assert loop not in h_refs
+    assert loop not in th_refs
+    assert h_refs.count(cb1) == 1
+    assert th_refs.count(cb2) == 1
+
+    # Re-init clears cb1 while h is still queued in ready_tasks_queues (debug=True).
+    ctx = contextvars.copy_context()
+    h.__init__(context=ctx)
+    del cb1, h_refs
+    gc.collect()
+    assert cb1_ref() is None
+    assert gc.get_referents(h) == [ctx]
+
+    # Running the loop in debug=True must not read freed callback_ptr.
+    loop.call_soon(loop.stop)
+    loop.run_forever()
+
+    th.cancel()
+    loop.close()
+    del th_refs, cb2, loop
+    gc.collect()
+    assert loop_ref() is None
+
+    # Surviving Handle and TimerHandle must traverse cleanly after loop destruction.
+    gc.collect()
+    assert gc.get_referents(h) == [ctx]
+    assert len(gc.get_referents(th)) >= 1
