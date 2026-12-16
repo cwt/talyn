@@ -40,7 +40,9 @@ pub fn callback_for_python_generic_callbacks(data: *const CallbackManager.Callba
 
     if (thread_safe) {
         if (data.cancelled()) {
-            _ = @cmpxchgStrong(u8, &handle.state, STATE_PENDING, STATE_CANCELLED, .acq_rel, .acquire);
+            // BUG-490: Match CPython stdlib asyncio and the non-threadsafe
+            // branch — loop.close() drops queued handles without marking them
+            // cancelled (cancelled() is True only after explicit handle.cancel()).
             @atomicStore(usize, &handle.blocking_task_id, 0, .release);
             python_c.py_decref(@ptrCast(handle));
             return;
@@ -60,14 +62,14 @@ pub fn callback_for_python_generic_callbacks(data: *const CallbackManager.Callba
         // a later cancel() cannot CancelTimer the new occupant.
         @atomicStore(usize, &handle.blocking_task_id, 0, .release);
     } else {
-        if (data.cancelled() or handle.state == STATE_CANCELLED) {
-            handle.blocking_task_id = 0;
+        if (data.cancelled() or @atomicLoad(u8, &handle.state, .acquire) == STATE_CANCELLED) {
+            @atomicStore(usize, &handle.blocking_task_id, 0, .release);
             python_c.py_decref(@ptrCast(handle));
             return;
         }
 
-        handle.state = STATE_EXECUTED;
-        handle.blocking_task_id = 0;
+        @atomicStore(u8, &handle.state, STATE_EXECUTED, .release);
+        @atomicStore(usize, &handle.blocking_task_id, 0, .release);
     }
 
     const py_context = handle.contextvars orelse {
@@ -179,7 +181,8 @@ pub fn handle_traverse(self: ?*PythonHandleObject, visit: python_c.visitproc, ar
 
 pub fn handle_clear(self: ?*PythonHandleObject) callconv(.c) c_int {
     const instance = self orelse return 0;
-    instance.state = STATE_CANCELLED;
+    @atomicStore(u8, &instance.state, STATE_CANCELLED, .release);
+    @atomicStore(usize, &instance.blocking_task_id, 0, .release);
     // BUG-457: Clear borrowed payload pointers before releasing the backing
     // objects so queue/IO traversal and debug-mode dispatch never read freed
     // pointers.
@@ -219,7 +222,7 @@ inline fn z_handle_init(self: *PythonHandleObject, args: ?PyObject, kwargs: ?PyO
 
     var py_context: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "O\x00", @ptrCast(&kwlist), &py_context) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "O\x00", @ptrCast(&kwlist), &py_context) == 0) {
         return error.PythonError;
     }
 
@@ -235,7 +238,7 @@ inline fn z_handle_init(self: *PythonHandleObject, args: ?PyObject, kwargs: ?PyO
     }
 
     self.contextvars = python_c.py_newref(py_context.?);
-    self.state = STATE_PENDING;
+    @atomicStore(u8, &self.state, STATE_PENDING, .release);
     self.thread_safe = false;
 
     return 0;
@@ -254,25 +257,17 @@ fn handle_get_context(self: ?*PythonHandleObject, _: ?PyObject) callconv(.c) ?Py
 }
 
 pub inline fn fast_handle_cancel(self: *PythonHandleObject) !void {
-    const thread_safe = self.thread_safe;
-    if (thread_safe) {
-        // BUG-31 & BUG-345: Atomically claim cancellation.
-        // If state was STATE_PENDING, transition to STATE_CANCELLED.
-        // If it was already STATE_EXECUTED or STATE_CANCELLED, cmpxchg fails and cancel has no effect.
-        const cmpxchg = @cmpxchgStrong(u8, &self.state, STATE_PENDING, STATE_CANCELLED, .acq_rel, .acquire);
-        if (cmpxchg != null) {
-            return;
-        }
-    } else {
-        if (self.state != STATE_PENDING) return;
-        self.state = STATE_CANCELLED;
+    // BUG-31 / BUG-345 / BUG-490: Atomically claim cancellation regardless of
+    // thread_safe so free-threaded inspections/cancellations cannot race.
+    // If state was STATE_PENDING, transition to STATE_CANCELLED; if it was
+    // already STATE_EXECUTED or STATE_CANCELLED, cmpxchg fails and cancel is a no-op.
+    const cmpxchg = @cmpxchgStrong(u8, &self.state, STATE_PENDING, STATE_CANCELLED, .acq_rel, .acquire);
+    if (cmpxchg != null) {
+        return;
     }
 
-    // BUG-336: acquire the ID with the same visibility
-    const blocking_task_id = switch (thread_safe) {
-        false => self.blocking_task_id,
-        true => @atomicLoad(usize, &self.blocking_task_id, .acquire),
-    };
+    // BUG-336 / BUG-490: acquire the ID atomically across all handles.
+    const blocking_task_id = @atomicLoad(usize, &self.blocking_task_id, .acquire);
     if (blocking_task_id > 0) {
         const loop_data = self.loop_data.?;
 
@@ -294,10 +289,7 @@ fn handle_cancel(self: ?*PythonHandleObject, _: ?PyObject) callconv(.c) ?PyObjec
 
 fn handle_cancelled(self: ?*PythonHandleObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
-    const state = switch (instance.thread_safe) {
-        false => instance.state,
-        true => @atomicLoad(u8, &instance.state, .acquire),
-    };
+    const state = @atomicLoad(u8, &instance.state, .acquire);
 
     return python_c.PyBool_FromLong(@intCast(@intFromBool(state == STATE_CANCELLED)));
 }

@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 472 |
-| Open | 11 |
+| Fixed | 473 |
+| Open | 10 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -525,7 +525,7 @@ Sorted by bug number. See individual bug files for details.
 | [487](487.md) | `Future.add_done_callback` OOM leaks context/callback references | Low | Fixed |
 | [488](488.md) | `z_task_init` still decrefs borrowed `None` when `name=None` (BUG-295 live) | Low | Fixed |
 | [489](489.md) | TimerHandle re-initialization leaves cancelled state and old timer armed | Low | Fixed |
-| [490](490.md) | `Handle.cancelled()` inconsistent between threadsafe and non-threadsafe handles on `loop.close()` | Low | Open |
+| [490](490.md) | `Handle.cancelled()` inconsistent between threadsafe and non-threadsafe handles on `loop.close()` | Low | Fixed |
 | [491](491.md) | `create_unix_server` double-decrefs server if `set_future_exception` fails | Low | Open |
 | [492](492.md) | Datagram `get_extra_info` ignores caller default on closed/failed fd and takes unneeded owned None | Low | Open |
 | [493](493.md) | Missing loop thread/fork guards in several Loop entry points | Low | Open |

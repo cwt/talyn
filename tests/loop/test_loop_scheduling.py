@@ -586,4 +586,34 @@ def test_bug345_call_soon_threadsafe_cancelled_status() -> None:
         loop.close()
 
 
+def test_bug490_handle_cancelled_consistent_on_loop_close() -> None:
+    """BUG-490: call_soon, call_soon_threadsafe, call_later, and call_at
+    handles must all report cancelled() == False after loop.close() (matching
+    CPython stdlib asyncio), while explicitly cancelled handles report True."""
+    loop = Loop()
+
+    def noop() -> None:
+        pass
+
+    h_soon = loop.call_soon(noop)
+    h_ts = loop.call_soon_threadsafe(noop)
+    h_later = loop.call_later(10.0, noop)
+    h_at = loop.call_at(loop.time() + 10.0, noop)
+    h_explicit = loop.call_soon_threadsafe(noop)
+    h_explicit.cancel()
+
+    loop.close()
+
+    assert h_soon.cancelled() is False
+    assert h_ts.cancelled() is False
+    assert h_later.cancelled() is False
+    assert h_at.cancelled() is False
+    assert h_explicit.cancelled() is True
+
+    # Post-close cancel() must safely flip state without touching the dead loop.
+    for h in (h_soon, h_ts, h_later, h_at):
+        h.cancel()
+        assert h.cancelled() is True
+
+
 
