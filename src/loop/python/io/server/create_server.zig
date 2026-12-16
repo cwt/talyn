@@ -76,6 +76,12 @@ const ServerSocketData = struct {
         const loop_data = utils.get_data_ptr(Loop, self.creation_data.loop.?);
         const allocator = loop_data.allocator;
 
+        // BUG-476: Close any un-transferred dup'd fd if create_server_socket
+        // was cancelled or failed before StreamServer took ownership.
+        if (self.socket_fd >= 0) {
+            _ = std.os.linux.close(self.socket_fd);
+            self.socket_fd = -1;
+        }
         if (self.address_list) |v| {
             allocator.free(v);
         }
@@ -249,7 +255,9 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
         server_data.* = .{
             .creation_data = creation_data_ptr,
             .address_list = try allocator.dupe(utils.Address, &.{addr}),
-            .socket_fd = @intCast(fd),
+            // BUG-476: Keep socket_fd = -1 until dup() succeeds so deinit can
+            // never close the caller's original socket fd.
+            .socket_fd = -1,
             .python_payload = .{ .traverse = &ServerSocketData.traverse },
         };
         errdefer allocator.free(server_data.address_list.?);
@@ -261,10 +269,14 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
             return error.SystemResources;
         }
         server_data.socket_fd = @intCast(dup_fd);
-        // BUG-53: If the dispatch below fails (or any subsequent
-        // operation before the StreamServer takes ownership), the
-        // dup'd fd leaks. Close it on error to prevent the leak.
-        errdefer _ = std.os.linux.close(server_data.socket_fd);
+        // BUG-53/BUG-476: If the dispatch below fails before ServerSocketData
+        // ownership transfers to the queued callback, close the dup'd fd here.
+        errdefer {
+            if (server_data.socket_fd >= 0) {
+                _ = std.os.linux.close(server_data.socket_fd);
+                server_data.socket_fd = -1;
+            }
+        }
 
         const callback = CallbackManager.Callback{
             .func = &create_server_socket,
@@ -514,7 +526,8 @@ fn z_create_server_socket(server_data: *ServerSocketData) !void {
         var addr_with_port = addr;
         addr_with_port.setPort(port);
 
-        const fd: std.posix.fd_t = if (server_data.socket_fd >= 0)
+        const from_dup = server_data.socket_fd >= 0;
+        const fd: std.posix.fd_t = if (from_dup)
             server_data.socket_fd
         else blk: {
             const flags: u32 = std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
@@ -527,11 +540,11 @@ fn z_create_server_socket(server_data: *ServerSocketData) !void {
         };
 
         var success = false;
-        defer if (!success and server_data.socket_fd < 0) {
+        defer if (!success and !from_dup) {
             _ = std.os.linux.close(fd);
         };
 
-        if (server_data.socket_fd < 0) {
+        if (!from_dup) {
             if (reuse_address) {
                 const val: c_int = 1;
                 _ = std.os.linux.setsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.REUSEADDR, @as([*]const u8, @ptrCast(std.mem.asBytes(&val))), @sizeOf(c_int));
@@ -586,6 +599,12 @@ fn z_create_server_socket(server_data: *ServerSocketData) !void {
         // constructor, success must stay false so a construction failure
         // still closes the not-yet-owned fd.
         success = true;
+        // BUG-476: Ownership of the dup'd fd has transferred to StreamServer;
+        // clear server_data.socket_fd so ServerSocketData.deinit() does not
+        // double-close it.
+        if (from_dup) {
+            server_data.socket_fd = -1;
+        }
 
         const server_ptr: *StreamServer.StreamServerObject = @ptrCast(server);
 

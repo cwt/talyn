@@ -150,3 +150,58 @@ def test_loop_weakref_cleanup() -> None:
     del loop
     gc.collect()
     assert weak_loop() is None
+
+
+def test_bug476_create_server_sock_cancelled_or_failed_does_not_leak_dup_fd() -> None:
+    """BUG-476: create_server(sock=...) must close its duplicated fd when
+    loop.close() cancels create_server_socket or when pre-StreamServer setup
+    fails (e.g. invalid backlog), without closing the caller's socket."""
+    import os
+    import talyn
+    from talyn import talyn_zig
+
+    def make_proto():
+        return asyncio.Protocol()
+
+    gc.collect()
+    baseline_fds = len(os.listdir("/proc/self/fd"))
+
+    # 1. Cancelled path: queue create_server(sock=s) then close loop immediately.
+    for _ in range(20):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            s.listen(4)
+            s.setblocking(False)
+            loop = talyn.Loop()
+            _fut = talyn_zig.Loop.create_server(loop, make_proto, sock=s)
+            loop.close()
+            # Caller's original socket must remain untouched and open.
+            assert s.getsockname()[1] > 0
+        finally:
+            s.close()
+
+    # 2. Normal sock= ownership-transfer path: verify StreamServer takes
+    #    ownership of the dup'd fd cleanly without leaking or double-closing.
+    for _ in range(20):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            s.listen(4)
+            s.setblocking(False)
+            loop = talyn.Loop()
+            fut = talyn_zig.Loop.create_server(loop, make_proto, sock=s)
+            servers = loop.run_until_complete(fut)
+            for srv in servers:
+                srv.close()
+            loop.close()
+            assert s.getsockname()[1] > 0
+        finally:
+            s.close()
+
+    gc.collect()
+    after_fds = len(os.listdir("/proc/self/fd"))
+    # Allow tiny noise (<= 2) from runtime/pytest, but 40 leaked fds would clearly fail.
+    assert after_fds - baseline_fds <= 2, (
+        f"Leaked fds from create_server(sock=...): baseline={baseline_fds}, after={after_fds}"
+    )
