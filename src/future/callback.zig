@@ -545,3 +545,32 @@ test "InlineQueue stays in heap mode after draining to empty (BUG-434)" {
     try q.append(testing.allocator, 60);
     try testing.expectEqualSlices(u32, &.{ 40, 50, 60 }, q.items());
 }
+
+test "Future.Callback.add_done_callback OOM leaves queue intact (BUG-487)" {
+    const testing = std.testing;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+
+    var loop_stub: Loop = undefined;
+    loop_stub.allocator = failing.allocator();
+
+    var fut: Future = .{
+        .loop = &loop_stub,
+        .status = .pending,
+        .released = false,
+        .callbacks_queue = .empty,
+        .exceptions_queue = .empty,
+    };
+    defer fut.callbacks_queue.deinit(testing.allocator);
+
+    const entry: Data = .{ .PythonGeneric = .{ .callback = null, .context = null } };
+    // First 2 fit inline (inline capacity = 2) with zero heap allocations.
+    try testing.expect(try add_done_callback(&fut, entry));
+    try testing.expect(try add_done_callback(&fut, entry));
+    try testing.expectEqual(@as(usize, 2), fut.callbacks_queue.items().len);
+
+    // 3rd triggers heap promotion -> OutOfMemory; caller retains ownership and
+    // existing 2 entries remain intact.
+    try testing.expectError(error.OutOfMemory, add_done_callback(&fut, entry));
+    try testing.expectEqual(@as(usize, 2), fut.callbacks_queue.items().len);
+    try testing.expectEqual(@as(usize, 0), fut.callbacks_queue.heap.capacity);
+}

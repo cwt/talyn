@@ -51,10 +51,17 @@ inline fn z_future_add_done_callback(self: *PythonFutureObject, args: []?PyObjec
         }
     }
 
+    var owns_cb_and_ctx = true;
+    errdefer if (owns_cb_and_ctx) {
+        python_c.py_decref(context.?);
+        python_c.py_decref(py_callback);
+    };
+
     if (future_data.released) {
         // BUG-442: a released future (tp_new-only or cleared after finishing)
         // must be an inert no-op and drop its owned callback/context refs
         // before touching `future_data.loop` (which may dangle after tp_clear).
+        owns_cb_and_ctx = false;
         python_c.py_decref(context.?);
         python_c.py_decref(py_callback);
         return python_c.get_py_none();
@@ -62,9 +69,13 @@ inline fn z_future_add_done_callback(self: *PythonFutureObject, args: []?PyObjec
 
     switch (future_data.status) {
         .pending => {
-            // BUG-442: release the transferred py_callback/context references
-            // if add_done_callback still reports no-op.
-            if (!(try Future.Callback.add_done_callback(future_data, .{ .PythonGeneric = .{ .callback = py_callback, .context = context.? } }))) {
+            // BUG-442 / BUG-487: ownership transfers only when add_done_callback
+            // succeeds and returns true; on allocation failure the errdefer above
+            // releases both references, and on no-op (false) we release them here.
+            if (try Future.Callback.add_done_callback(future_data, .{ .PythonGeneric = .{ .callback = py_callback, .context = context.? } })) {
+                owns_cb_and_ctx = false;
+            } else {
+                owns_cb_and_ctx = false;
                 python_c.py_decref(context.?);
                 python_c.py_decref(py_callback);
             }
@@ -72,17 +83,10 @@ inline fn z_future_add_done_callback(self: *PythonFutureObject, args: []?PyObjec
         .finished, .canceled => {
             const loop_data = future_data.loop;
             if (!loop_data.initialized) {
-                python_c.py_decref(context.?);
-                python_c.py_decref(py_callback);
                 python_c.raise_python_runtime_error("Event loop is closed\x00");
                 return error.PythonError;
             }
             const handle = blk: {
-                errdefer {
-                    python_c.py_decref(context.?);
-                    python_c.py_decref(py_callback);
-                }
-
                 const callback_args = try loop_data.allocator.alloc(PyObject, 1);
                 errdefer loop_data.allocator.free(callback_args);
 
@@ -90,6 +94,7 @@ inline fn z_future_add_done_callback(self: *PythonFutureObject, args: []?PyObjec
 
                 break :blk try Handle.fast_new_handle(context.?, loop_data, py_callback, callback_args, false);
             };
+            owns_cb_and_ctx = false;
             python_c.py_incref(@ptrCast(self));
             errdefer python_c.py_decref(@ptrCast(handle));
 

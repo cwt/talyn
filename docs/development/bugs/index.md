@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 469 |
-| Open | 14 |
+| Fixed | 470 |
+| Open | 13 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -522,7 +522,7 @@ Sorted by bug number. See individual bug files for details.
 | [484](484.md) | `talyn_module_exec` errdefers dead in `c_int` function | Medium | Fixed |
 | [485](485.md) | `py_decref_and_set_null` decrefs before clearing pointer | Medium | Fixed |
 | [486](486.md) | Future done callback slice invalidated by reentrant `Future.__init__` | Critical | Fixed |
-| [487](487.md) | `Future.add_done_callback` OOM leaks context/callback references | Low | Open |
+| [487](487.md) | `Future.add_done_callback` OOM leaks context/callback references | Low | Fixed |
 | [488](488.md) | `z_task_init` still decrefs borrowed `None` when `name=None` (BUG-295 live) | Low | Open |
 | [489](489.md) | TimerHandle re-initialization leaves cancelled state and old timer armed | Low | Open |
 | [490](490.md) | `Handle.cancelled()` inconsistent between threadsafe and non-threadsafe handles on `loop.close()` | Low | Open |
