@@ -119,6 +119,7 @@ fn unix_connect_callback(data: *const CallbackManager.CallbackData) !void {
 
 inline fn z_loop_create_unix_connection(self: *LoopObject, args: []?PyObject, knames: ?PyObject) !*FutureObject {
     if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     if (args.len < 2) {
         python_c.raise_python_value_error("protocol_factory and path are required");
         return error.PythonError;
@@ -193,6 +194,7 @@ pub fn loop_create_unix_connection(self: ?*LoopObject, args: ?[*]?PyObject, narg
 
 inline fn z_loop_create_unix_server(self: *LoopObject, args: []?PyObject, knames: ?PyObject) !*FutureObject {
     if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     if (args.len < 2) {
         python_c.raise_python_value_error("protocol_factory and path are required");
         return error.PythonError;

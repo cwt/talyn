@@ -12,6 +12,8 @@ const LoopObject = Loop.Python.LoopObject;
 const Scheduling = @import("scheduling.zig");
 
 inline fn z_loop_add_signal_handler(self: *LoopObject, args: []?PyObject, knames: ?PyObject) !PyObject {
+    if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     var merged: [2]?PyObject = undefined;
     try python_c.merge_vector_call_args(args, knames, &.{ "sig", "callback" }, &merged);
     if (merged[0] == null or merged[1] == null) {
@@ -88,6 +90,8 @@ pub fn loop_add_signal_handler(self: ?*LoopObject, args: ?[*]?PyObject, nargs: i
 }
 
 pub fn loop_remove_signal_handler(self: ?*LoopObject, py_sig: ?PyObject) callconv(.c) ?PyObject {
+    if (Loop.Python.check_forked(self.?)) return null;
+    if (Loop.Python.check_thread(self.?)) return null;
     if (!python_c.long_check(py_sig.?)) {
         python_c.raise_python_type_error("Invalid signal\x00");
         return null;
@@ -104,6 +108,9 @@ pub fn loop_remove_signal_handler(self: ?*LoopObject, py_sig: ?PyObject) callcon
     const mutex = &loop_data.mutex;
     mutex.lock();
     defer mutex.unlock();
+    if (!loop_data.initialized) {
+        return python_c.get_py_false();
+    }
 
     const sig_enum2 = std.enums.fromInt(std.os.linux.SIG, @as(@typeInfo(std.os.linux.SIG).@"enum".tag_type, @intCast(sig))) orelse {
         python_c.raise_python_value_error("Invalid signal\x00");

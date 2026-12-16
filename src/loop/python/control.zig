@@ -231,6 +231,8 @@ pub fn loop_add_hook(self: ?*LoopObject, args: ?[*]const ?PyObject, nargs: pytho
 }
 
 fn z_loop_add_hook(self: *LoopObject, args: []const ?PyObject) !PyObject {
+    if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     if (args.len < 2) {
         python_c.raise_python_type_error("add_hook requires hook_type and callback arguments\x00");
         return error.PythonError;
@@ -337,6 +339,8 @@ pub fn loop_add_path_watcher(self: ?*LoopObject, args: ?[*]const ?PyObject, narg
 }
 
 fn z_loop_add_path_watcher(self: *LoopObject, args: []const ?PyObject) !PyObject {
+    if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     if (args.len < 3) {
         python_c.raise_python_type_error("add_path_watcher requires path, mask, and callback arguments\x00");
         return error.PythonError;
@@ -379,6 +383,8 @@ pub fn loop_add_child_handler(self: ?*LoopObject, args: ?[*]const ?PyObject, nar
 }
 
 fn z_loop_add_child_handler(self: *LoopObject, args: []const ?PyObject, knames: ?PyObject) !PyObject {
+    if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     var merged: [2]?PyObject = undefined;
     try python_c.merge_vector_call_args(args, knames, &.{ "pid", "callback" }, &merged);
     if (merged[0] == null or merged[1] == null) {
@@ -402,6 +408,8 @@ pub fn loop_remove_child_handler(self: ?*LoopObject, args: ?[*]const ?PyObject, 
 }
 
 fn z_loop_remove_child_handler(self: *LoopObject, args: []const ?PyObject, knames: ?PyObject) !PyObject {
+    if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     var merged: [1]?PyObject = undefined;
     try python_c.merge_vector_call_args(args, knames, &.{"pid"}, &merged);
     if (merged[0] == null) {

@@ -749,3 +749,60 @@ def test_bug489_timer_handle_reinit_rejected_keeps_timer_cancellable() -> None:
         assert fired == []
     finally:
         loop.close()
+
+
+def test_bug493_loop_thread_guards_and_closed_remove_signal(tmp_path) -> None:
+    """BUG-493: getaddrinfo, create_unix_connection/server, hook/watcher/child
+    handler, and signal handler entry points must enforce check_thread in debug
+    mode, and remove_signal_handler on a closed loop must safely return False."""
+    import signal
+    import threading
+
+    loop = Loop()
+    loop.set_debug(True)
+    unix_path = str(tmp_path / "bug493.sock")
+    errors: list[tuple[str, BaseException]] = []
+
+    def noop(*_args) -> None:
+        pass
+
+    def worker() -> None:
+        calls = [
+            ("getaddrinfo", loop.getaddrinfo, ("127.0.0.1", 80)),
+            ("create_unix_connection", loop.create_unix_connection, (asyncio.Protocol, unix_path)),
+            ("create_unix_server", loop.create_unix_server, (asyncio.Protocol, unix_path)),
+            ("_add_hook", loop._add_hook, (0, noop)),
+            ("_add_path_watcher", loop._add_path_watcher, (str(tmp_path), 1, noop)),
+            ("add_child_handler", loop.add_child_handler, (999999, noop)),
+            ("remove_child_handler", loop.remove_child_handler, (999999,)),
+            ("add_signal_handler", loop.add_signal_handler, (signal.SIGUSR1, noop)),
+            ("remove_signal_handler", loop.remove_signal_handler, (signal.SIGUSR1,)),
+        ]
+        for name, fn, fn_args in calls:
+            try:
+                res = fn(*fn_args)
+                if asyncio.iscoroutine(res):
+                    try:
+                        res.send(None)
+                    finally:
+                        res.close()
+            except RuntimeError as exc:
+                if "different thread" not in str(exc):
+                    errors.append((name, exc))
+            except BaseException as exc:
+                errors.append((name, exc))
+            else:
+                errors.append((name, AssertionError(f"{name} did not raise RuntimeError")))
+
+    try:
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert errors == []
+    finally:
+        loop.close()
+
+    # After close, remove_signal_handler must safely return False (not touch
+    # torn-down unix_signals state).
+    assert loop.remove_signal_handler(signal.SIGUSR1) is False

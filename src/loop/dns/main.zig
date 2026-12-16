@@ -22,7 +22,6 @@ allocator: std.mem.Allocator = undefined,
 configuration: Parsers.Configuration = undefined,
 
 cache_entries: [DNSCacheEntries]Cache = undefined,
-parsed_hostname_buf: [255]u8 = undefined,
 
 ipv6_supported: bool = false,
 
@@ -115,7 +114,8 @@ pub fn lookup(
     timeout: ?Resolv.DnsTimeout,
 ) !?[]const utils.Address {
     if (hostname.len > 255) return error.InvalidHostname;
-    const parsed_hostname = std.ascii.lowerString(self.parsed_hostname_buf[0..hostname.len], hostname);
+    var parsed_hostname_buf: [255]u8 = undefined;
+    const parsed_hostname = std.ascii.lowerString(parsed_hostname_buf[0..hostname.len], hostname);
 
     const cache_slot = self.get_cache_slot(parsed_hostname);
     const record = cache_slot.get(parsed_hostname) orelse {
@@ -261,7 +261,6 @@ test "get_cache_slot returns consistent slot for same hostname" {
         .allocator = std.testing.allocator,
         .configuration = undefined,
         .cache_entries = undefined,
-        .parsed_hostname_buf = undefined,
         .ipv6_supported = false,
         .pending_queries = PendingList.init(std.testing.allocator),
     };
@@ -282,7 +281,6 @@ test "get_cache_slot distributes hostnames across slots" {
         .allocator = std.testing.allocator,
         .configuration = undefined,
         .cache_entries = undefined,
-        .parsed_hostname_buf = undefined,
         .ipv6_supported = false,
         .pending_queries = PendingList.init(std.testing.allocator),
     };
@@ -324,7 +322,6 @@ test "get_cache_slot handles different hostname lengths" {
         .allocator = std.testing.allocator,
         .configuration = undefined,
         .cache_entries = undefined,
-        .parsed_hostname_buf = undefined,
         .ipv6_supported = false,
         .pending_queries = PendingList.init(std.testing.allocator),
     };

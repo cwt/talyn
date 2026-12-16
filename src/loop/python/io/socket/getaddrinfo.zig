@@ -154,6 +154,7 @@ fn build_result_tuple(address_list: []const utils.Address, port: u16, family_fil
 
 inline fn z_loop_getaddrinfo(self: *LoopObject, args: []const ?PyObject, knames: ?PyObject) !*FutureObject {
     if (Loop.Python.check_forked(self)) return error.PythonError;
+    if (Loop.Python.check_thread(self)) return error.PythonError;
     if (args.len < 1) {
         python_c.raise_python_value_error("host argument is required\x00");
         return error.PythonError;
