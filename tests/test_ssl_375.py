@@ -371,3 +371,140 @@ async def test_bug467_unix_peer_closes_before_tls_handshake_does_not_hang(tmp_pa
     finally:
         server.close()
         await server.wait_closed()
+
+
+def test_bug468_write_preserves_fifo_order_with_pending_buffer():
+    """BUG-468: subsequent write() calls when _write_buffer is non-empty (after
+    WantRead, WantWrite, or partial write) must never bypass buffered plaintext."""
+    # Case 1: WantRead queues FIRST; subsequent SECOND must not bypass FIRST.
+    ssp = _FakeSSP([ssl.SSLWantReadError(), 5, 6])
+    wrapper = _SSLTransportWrapper(ssp, object(), ssl)
+
+    wrapper.write(b"FIRST")
+    wrapper.write(b"SECOND")
+    assert ssp._sslobj.consumed == [b"FIRST"]
+    assert [bytes(c) for c in wrapper._write_buffer] == [b"FIRST", b"SECOND"]
+
+    # When _write_wants_read clears and flush runs, FIRST is encrypted before SECOND.
+    ssp._write_wants_read = False
+    wrapper._flush_write_buffer()
+    assert ssp._sslobj.consumed == [b"FIRST", b"FIRST", b"SECOND"]
+    assert len(wrapper._write_buffer) == 0
+
+    # Case 2: partial write leaves remainder "345"; next write("ABCDEF") must
+    # drain "345" before "ABCDEF".
+    ssp2 = _FakeSSP([2, 3, 6])
+    wrapper2 = _SSLTransportWrapper(ssp2, object(), ssl)
+    wrapper2.write(b"12345")
+    assert [bytes(c) for c in wrapper2._write_buffer] == [b"345"]
+    wrapper2.write(b"ABCDEF")
+    assert ssp2._sslobj.consumed == [b"12345", b"345", b"ABCDEF"]
+    assert len(wrapper2._write_buffer) == 0
+
+
+def test_bug468_get_write_buffer_size_includes_plaintext_and_outgoing_bio():
+    """BUG-468: get_write_buffer_size() must include _write_buffer and outgoing BIO."""
+
+    class RawBuf:
+        def __init__(self, size):
+            self._size = size
+
+        def get_write_buffer_size(self):
+            return self._size
+
+    ssp = _FakeSSP([ssl.SSLWantReadError()])
+    outgoing = ssl.MemoryBIO()
+    outgoing.write(b"cipher1234")  # 10 bytes
+    ssp._outgoing = outgoing
+    wrapper = _SSLTransportWrapper(ssp, RawBuf(7), ssl)
+    wrapper.write(b"plain")  # 5 bytes buffered in _write_buffer
+
+    assert wrapper.get_write_buffer_size() == 5 + 10 + 7
+
+
+def test_bug468_resume_writing_flushes_buffer_before_app_callback():
+    """BUG-468: SSL protocol resume_writing() must flush _write_buffer BEFORE
+    invoking app_protocol.resume_writing() so synchronous writes inside the
+    callback cannot overtake older queued bytes."""
+    import os
+    import subprocess
+    import tempfile
+
+    keyf = tempfile.NamedTemporaryFile(suffix=".key", delete=False)
+    certf = tempfile.NamedTemporaryFile(suffix=".crt", delete=False)
+    keyf.close()
+    certf.close()
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                keyf.name,
+                "-out",
+                certf.name,
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=certf.name, keyfile=keyf.name)
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            received = bytearray()
+            done_fut = loop.create_future()
+
+            class ServerProto(asyncio.Protocol):
+                def data_received(self, data):
+                    received.extend(data)
+                    if len(received) >= len(b"OLDER_DATA_NEW_DATA"):
+                        if not done_fut.done():
+                            done_fut.set_result(bytes(received))
+
+            class ClientProto(asyncio.Protocol):
+                def __init__(self):
+                    self.transport = None
+
+                def connection_made(self, transport):
+                    self.transport = transport
+
+                def resume_writing(self):
+                    self.transport.write(b"NEW_DATA")
+
+            server = await loop.create_server(
+                ServerProto, "127.0.0.1", 0, ssl=server_ctx
+            )
+            host, port = server.sockets[0].getsockname()[:2]
+            try:
+                transport, _proto = await loop.create_connection(
+                    ClientProto, host, port, ssl=client_ctx
+                )
+                ssl_proto = transport._ssl_protocol
+                # Simulate backpressure pause, queue OLDER_DATA_, then resume.
+                ssl_proto.pause_writing()
+                transport.write(b"OLDER_DATA_")
+                assert transport.get_write_buffer_size() >= len(b"OLDER_DATA_")
+                ssl_proto.resume_writing()
+                got = await asyncio.wait_for(done_fut, timeout=3.0)
+                assert got == b"OLDER_DATA_NEW_DATA"
+                transport.close()
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        talyn.run(run())
+    finally:
+        os.unlink(keyf.name)
+        os.unlink(certf.name)

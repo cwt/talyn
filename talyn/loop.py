@@ -53,47 +53,51 @@ class _SSLTransportWrapper:
         self._write_buffer = _WriteBuffer()
 
     def write(self, data):
+        if not data or self._closing:
+            return
+        view = memoryview(bytes(data))
         # Check if SSL writing is paused
         if getattr(self._ssp, "_ssl_writing_paused", False):
-            self._write_buffer.append(data)
+            self._write_buffer.append(view)
             return
-        # BUG-54: Handle SSLWantWriteError (renegotiation), SSLWantReadError
-        # (need to read more before writing), and SSLError (fatal). The
-        # previous code let these exceptions propagate uncaught, crashing
-        # the protocol. The stdlib's asyncio.sslproto.SSL_Protocol._write_want_write
-        # sets _read_wants_read / _write_wants_write flags and re-arms the
-        # appropriate waiter. We mirror that here: on WantRead or WantWrite,
-        # mark the state and let the transport's pause/resume handle re-arming.
-        # BUG-375: on WantRead/WantWrite (renegotiation, read-side need)
-        # or a partial write, the plaintext that _sslobj.write did not
-        # consume must be buffered for a later flush, not dropped on the
-        # floor.
-        view = memoryview(data)
+        # BUG-468: If older plaintext is already queued in _write_buffer (from a
+        # prior partial write, WantRead, or WantWrite), never bypass it with a
+        # direct _sslobj.write(view); preserve strict FIFO order by appending
+        # and draining from the front.
+        if self._write_buffer:
+            self._write_buffer.append(view)
+            if not getattr(self._ssp, "_write_wants_read", False) and not getattr(
+                self._ssp, "_write_wants_write", False
+            ):
+                self._flush_write_buffer()
+            self._ssp._f()
+            return
+        # BUG-54 / BUG-375: Handle SSLWantWriteError, SSLWantReadError,
+        # partial writes, and fatal SSLError without dropping plaintext.
         try:
             written = self._ssp._sslobj.write(view)
         except self._sslmod.SSLWantReadError:
-            # Need to read more data from the peer before we can write.
-            # Set the flag so the read side knows to re-arm.
             self._ssp._write_wants_read = True
             self._write_buffer.append(view)
         except self._sslmod.SSLWantWriteError:
-            # Need to wait for the write side to drain before writing.
-            # Set the flag so the write side knows to re-arm.
             self._ssp._write_wants_write = True
             self._write_buffer.append(view)
         except (self._sslmod.SSLError, self._sslmod.SSLSyscallError) as exc:
-            # Fatal SSL error — close the transport.
             self._ssp._f()
             if self._loop is not None and not self._loop.is_closed():
                 self._loop.call_soon(self._fatal_error, exc)
             return
         else:
+            self._ssp._write_wants_read = False
+            self._ssp._write_wants_write = False
             if written < len(view):
                 self._write_buffer.append(view[written:])
         self._ssp._f()
 
     def _flush_write_buffer(self):
-        # Flush any buffered application data to SSL object
+        if self._ssp is None or getattr(self._ssp, "_sslobj", None) is None:
+            return
+        # Flush any buffered application data to SSL object in strict FIFO order
         while self._write_buffer:
             data = self._write_buffer.popleft()
             # BUG-375: honor the partial-write return — requeue only the
@@ -114,6 +118,8 @@ class _SSLTransportWrapper:
                 if self._loop is not None and not self._loop.is_closed():
                     self._loop.call_soon(self._fatal_error, exc)
                 return
+            self._ssp._write_wants_read = False
+            self._ssp._write_wants_write = False
             if written < len(view):
                 self._write_buffer.appendleft(view[written:])
                 if written == 0:
@@ -221,13 +227,24 @@ class _SSLTransportWrapper:
         return self._raw_t.can_write_eof()
 
     def write_eof(self):
+        if self._write_buffer:
+            self._flush_write_buffer()
+            if self._ssp is not None:
+                self._ssp._f()
         self._raw_t.write_eof()
 
     def abort(self):
         self._raw_t.abort()
 
     def get_write_buffer_size(self):
-        return self._raw_t.get_write_buffer_size()
+        buffered = sum(len(chunk) for chunk in self._write_buffer)
+        outgoing = getattr(self._ssp, "_outgoing", None)
+        if outgoing is not None:
+            buffered += outgoing.pending
+        raw_size = self._raw_t.get_write_buffer_size()
+        if buffered == 0:
+            return raw_size
+        return buffered + raw_size
 
     def get_write_buffer_limits(self):
         return self._raw_t.get_write_buffer_limits()
@@ -752,16 +769,26 @@ class Loop(_Loop):
                 # Resume SSL layer writing - this is called when the transport's
                 # write buffer drains below the low-water mark
                 self._ssl_writing_paused = False
+                self._write_wants_write = False
+                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
+                # the application protocol so any synchronous write() inside
+                # resume_writing() cannot bypass older queued bytes.
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    self._wrapper._flush_write_buffer()
+                self._f()
+                if (
+                    hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                    and self._wrapper._closing
+                    and not self._wrapper._write_buffer
+                ):
+                    self._wrapper._start_shutdown()
+                    return
                 if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
                     try:
                         self._ap.resume_writing()
                     except Exception:
                         logger.exception("Unhandled exception in event loop callback")
-                # BUG-375: flush the wrapper's plaintext write buffer that
-                # was stranding while writes were paused.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
 
             def _h(self):
                 try:
@@ -798,6 +825,16 @@ class Loop(_Loop):
                         self._ap.data_received(b"".join(chunks))
                     except Exception:
                         logger.exception("Unhandled exception in event loop callback")
+                if (
+                    getattr(self, "_write_wants_read", False)
+                    and hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                ):
+                    self._write_wants_read = False
+                    self._wrapper._flush_write_buffer()
+                    self._f()
+                    if self._wrapper._closing and not self._wrapper._write_buffer:
+                        self._wrapper._start_shutdown()
 
             def _f(self):
                 d = self._outgoing.read()
@@ -987,14 +1024,25 @@ class Loop(_Loop):
                 # Resume SSL layer writing - this is called when the transport's
                 # write buffer drains below the low-water mark
                 self._ssl_writing_paused = False
+                self._write_wants_write = False
+                # BUG-468: flush buffered plaintext BEFORE notifying the
+                # application protocol so synchronous writes stay in FIFO order.
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    self._wrapper._flush_write_buffer()
+                self._f()
+                if (
+                    hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                    and self._wrapper._closing
+                    and not self._wrapper._write_buffer
+                ):
+                    self._wrapper._start_shutdown()
+                    return
                 if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
                     try:
                         self._ap.resume_writing()
                     except Exception:
                         logger.exception("Unhandled exception in event loop callback")
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
 
             def _h(self):
                 try:
@@ -1035,6 +1083,16 @@ class Loop(_Loop):
                     chunks.append(d)
                 if chunks:
                     app_protocol.data_received(b"".join(chunks))
+                if (
+                    getattr(self, "_write_wants_read", False)
+                    and hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                ):
+                    self._write_wants_read = False
+                    self._wrapper._flush_write_buffer()
+                    self._f()
+                    if self._wrapper._closing and not self._wrapper._write_buffer:
+                        self._wrapper._start_shutdown()
                 if got_eof:
                     try:
                         app_protocol.eof_received()
@@ -1275,16 +1333,26 @@ class Loop(_Loop):
                 # Resume SSL layer writing - this is called when the transport's
                 # write buffer drains below the low-water mark
                 self._ssl_writing_paused = False
+                self._write_wants_write = False
+                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
+                # the application protocol so any synchronous write() inside
+                # resume_writing() cannot bypass older queued bytes.
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    self._wrapper._flush_write_buffer()
+                self._f()
+                if (
+                    hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                    and self._wrapper._closing
+                    and not self._wrapper._write_buffer
+                ):
+                    self._wrapper._start_shutdown()
+                    return
                 if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
                     try:
                         self._ap.resume_writing()
                     except Exception:
                         logger.exception("Unhandled exception in event loop callback")
-                # BUG-375: flush the wrapper's plaintext write buffer that
-                # was stranding while writes were paused.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
 
             def _h(self):
                 try:
@@ -1324,6 +1392,16 @@ class Loop(_Loop):
                     chunks.append(d)
                 if chunks:
                     self._ap.data_received(b"".join(chunks))
+                if (
+                    getattr(self, "_write_wants_read", False)
+                    and hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                ):
+                    self._write_wants_read = False
+                    self._wrapper._flush_write_buffer()
+                    self._f()
+                    if self._wrapper._closing and not self._wrapper._write_buffer:
+                        self._wrapper._start_shutdown()
                 if got_eof:
                     try:
                         self._ap.eof_received()
@@ -1520,16 +1598,26 @@ class Loop(_Loop):
                 # Resume SSL layer writing - this is called when the transport's
                 # write buffer drains below the low-water mark
                 self._ssl_writing_paused = False
+                self._write_wants_write = False
+                # BUG-375 / BUG-468: flush buffered plaintext BEFORE notifying
+                # the application protocol so any synchronous write() inside
+                # resume_writing() cannot bypass older queued bytes.
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    self._wrapper._flush_write_buffer()
+                self._f()
+                if (
+                    hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                    and self._wrapper._closing
+                    and not self._wrapper._write_buffer
+                ):
+                    self._wrapper._start_shutdown()
+                    return
                 if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
                     try:
                         self._ap.resume_writing()
                     except Exception:
                         logger.exception("Unhandled exception in event loop callback")
-                # BUG-375: flush the wrapper's plaintext write buffer that
-                # was stranding while writes were paused.
-                if hasattr(self, "_wrapper") and self._wrapper is not None:
-                    self._wrapper._flush_write_buffer()
-                self._f()
 
             def _h(self):
                 try:
@@ -1570,6 +1658,16 @@ class Loop(_Loop):
                     chunks.append(d)
                 if chunks:
                     app_protocol.data_received(b"".join(chunks))
+                if (
+                    getattr(self, "_write_wants_read", False)
+                    and hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                ):
+                    self._write_wants_read = False
+                    self._wrapper._flush_write_buffer()
+                    self._f()
+                    if self._wrapper._closing and not self._wrapper._write_buffer:
+                        self._wrapper._start_shutdown()
                 if got_eof:
                     try:
                         app_protocol.eof_received()
@@ -1689,6 +1787,34 @@ class Loop(_Loop):
                 self._ap.eof_received()
                 return False
 
+            def pause_writing(self):
+                self._ssl_writing_paused = True
+                if hasattr(self, "_ap") and hasattr(self._ap, "pause_writing"):
+                    try:
+                        self._ap.pause_writing()
+                    except Exception:
+                        logger.exception("Unhandled exception in event loop callback")
+
+            def resume_writing(self):
+                self._ssl_writing_paused = False
+                self._write_wants_write = False
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    self._wrapper._flush_write_buffer()
+                self._f()
+                if (
+                    hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                    and self._wrapper._closing
+                    and not self._wrapper._write_buffer
+                ):
+                    self._wrapper._start_shutdown()
+                    return
+                if hasattr(self, "_ap") and hasattr(self._ap, "resume_writing"):
+                    try:
+                        self._ap.resume_writing()
+                    except Exception:
+                        logger.exception("Unhandled exception in event loop callback")
+
             def _h(self):
                 try:
                     self._sslobj.do_handshake()
@@ -1717,6 +1843,16 @@ class Loop(_Loop):
                     if not d:
                         break
                     self._ap.data_received(d)
+                if (
+                    getattr(self, "_write_wants_read", False)
+                    and hasattr(self, "_wrapper")
+                    and self._wrapper is not None
+                ):
+                    self._write_wants_read = False
+                    self._wrapper._flush_write_buffer()
+                    self._f()
+                    if self._wrapper._closing and not self._wrapper._write_buffer:
+                        self._wrapper._start_shutdown()
 
             def _f(self):
                 d = self._outgoing.read()

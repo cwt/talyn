@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 449 |
-| Open | 34 |
+| Fixed | 450 |
+| Open | 33 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -503,7 +503,7 @@ Sorted by bug number. See individual bug files for details.
 | [465](465.md) | `z_create_socket_connection` leaks creation data on pre-errdefer errors | High | Fixed |
 | [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Fixed |
 | [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Fixed |
-| [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Open |
+| [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Fixed |
 | [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Open |
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Open |
 | [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Open |
