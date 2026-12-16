@@ -290,6 +290,12 @@ pub fn create_socket_connection(data: *const CallbackManager.CallbackData) !void
     // `connection_data` (and the `creation_data` it embeds), so we must not read
     // `socket_creation_data.creation_data.future` after such a free.
     const fut = socket_creation_data.creation_data.future.?;
+    // BUG-456: Keep our own strong reference to `fut` across deinit() and
+    // z_create_socket_connection() (which may deinit `socket_creation_data` /
+    // `mcs` on error), so `set_future_exception(..., fut)` never UAFs when the
+    // caller dropped its reference to the future.
+    python_c.py_incref(@ptrCast(fut));
+    defer python_c.py_decref(@ptrCast(fut));
 
     // `connection_data` is owned by this callback until `z_create_socket_connection`
     // succeeds in creating the `MultiConnectState` (which then owns it and frees it in
@@ -460,6 +466,10 @@ fn socket_connected_callback(data: *const CallbackManager.CallbackData) !void {
         if (!(mcs.timer_scheduled and !mcs.timer_fired) and mcs.pending == 0) mcs.deinit();
         return error.PythonError;
     };
+    // BUG-456: Hold our own strong reference to `fut` across `mcs.deinit()` so
+    // `set_future_exception(..., fut)` never UAFs when `mcs` held the last ref.
+    python_c.py_incref(@ptrCast(fut));
+    defer python_c.py_decref(@ptrCast(fut));
     const protocol_factory = creation_data.protocol_factory orelse {
         if (!(mcs.timer_scheduled and !mcs.timer_fired) and mcs.pending == 0) mcs.deinit();
         return set_future_exception(error.PythonError, fut);

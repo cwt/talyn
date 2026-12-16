@@ -322,3 +322,75 @@ def test_abort_with_pending_writes_no_stale_fd_write() -> None:
     """BUG-275: cancelled writes must not be resurrected after force_close."""
     result = _run_repro_in_subprocess(_ABORT_WITH_PENDING_WRITES_SCRIPT)
     _assert_clean(result, "abort-with-pending-writes stale-fd regression")
+
+
+_DISCARDED_FUTURE_CREATE_CONN_UAF_SCRIPT = textwrap.dedent(
+    """\
+    import asyncio, gc, socket, threading, talyn
+    from talyn import talyn_zig
+
+    def quiet_handler(_loop, _ctx):
+        return None
+
+    # 1. Cancelled create_socket_connection with sole future ref owned by creation_data.
+    for _ in range(50):
+        loop = talyn.Loop()
+        loop.set_exception_handler(quiet_handler)
+        fut = talyn_zig.Loop.create_connection(loop, asyncio.Protocol, "127.0.0.1", 80)
+        del fut
+        gc.collect()
+        loop.close()
+
+    # 2. z_create_socket_connection error path (invalid port) with discarded future.
+    loop = talyn.Loop()
+    loop.set_exception_handler(quiet_handler)
+    for _ in range(100):
+        fut = talyn_zig.Loop.create_connection(loop, asyncio.Protocol, "127.0.0.1", 70000)
+        del fut
+    gc.collect()
+    loop.call_later(0.05, loop.stop)
+    loop.run_forever()
+    loop.close()
+
+    # 3. socket_connected_callback error path (raising protocol_factory) with discarded future.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    port = srv.getsockname()[1]
+
+    def accept_loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                break
+            c.close()
+
+    t = threading.Thread(target=accept_loop, daemon=True)
+    t.start()
+
+    def failing_factory():
+        raise RuntimeError("boom")
+
+    loop = talyn.Loop()
+    loop.set_exception_handler(quiet_handler)
+    for _ in range(100):
+        fut = talyn_zig.Loop.create_connection(loop, failing_factory, "127.0.0.1", port)
+        del fut
+    gc.collect()
+    loop.call_later(0.1, loop.stop)
+    loop.run_forever()
+    loop.close()
+    srv.close()
+
+    print("DONE")
+    """
+)
+
+
+def test_bug456_discarded_future_create_connection_no_uaf() -> None:
+    """BUG-456: create_socket_connection and socket_connected_callback must hold
+    an owned reference to fut across deinit() before calling set_future_exception."""
+    result = _run_repro_in_subprocess(_DISCARDED_FUTURE_CREATE_CONN_UAF_SCRIPT)
+    _assert_clean(result, "BUG-456 discarded-future create_connection UAF regression")
