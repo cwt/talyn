@@ -51,6 +51,16 @@ pub inline fn queue_read_operation(transport: *StreamTransportObject, read_trans
             }
             errdefer python_c.PyBuffer_Release(&py_buffer);
 
+            // BUG-466: Reject empty buffers before unwrapping py_buffer.buf.
+            // PEP 3118 permits buf == NULL with len == 0 (which panicked on
+            // buf.?), and non-null 0-length buffers (e.g. bytearray()) would
+            // submit a 0-byte read SQE that completes with res=0 and triggers
+            // spurious EOF. Match CPython asyncio's explicit RuntimeError.
+            if (py_buffer.buf == null or py_buffer.len <= 0) {
+                python_c.raise_python_runtime_error("get_buffer() returned an empty buffer\x00");
+                return error.PythonError;
+            }
+
             const buffer_to_read: [*]u8 = @ptrCast(py_buffer.buf.?);
             try read_transport.perform(buffer_to_read[0..@intCast(py_buffer.len)]);
 

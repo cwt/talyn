@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 447 |
-| Open | 36 |
+| Fixed | 448 |
+| Open | 35 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -501,7 +501,7 @@ Sorted by bug number. See individual bug files for details.
 | [463](463.md) | PseudoSocket `getpeername`/`setsockopt` hit unreachable on closed fd | High | Fixed |
 | [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Open |
 | [465](465.md) | `z_create_socket_connection` leaks creation data on pre-errdefer errors | High | Fixed |
-| [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Open |
+| [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Fixed |
 | [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Open |
 | [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Open |
 | [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Open |

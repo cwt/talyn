@@ -270,3 +270,150 @@ def test_bug439_gc_cycle_buffered_protocol_releases_buffer_once():
     )
     assert p_ref() is None
     assert b_ref() is None
+
+
+def test_bug466_buffered_protocol_empty_get_buffer_raises_runtime_error():
+    """BUG-466: BufferedProtocol.get_buffer() returning an empty buffer — both
+    non-null empty (bytearray()) and NULL-backed empty
+    ((ctypes.c_ubyte * 0).from_address(0)) — must raise RuntimeError instead of
+    panicking on buf.? or triggering a spurious 0-byte EOF."""
+    import ctypes
+    import socket
+
+    import pytest
+
+    def make_empty_bytearray():
+        return bytearray()
+
+    def make_null_backed_empty():
+        return (ctypes.c_ubyte * 0).from_address(0)
+
+    for make_empty in (make_empty_bytearray, make_null_backed_empty):
+        # 1. Empty buffer on initial read fails create_connection cleanly.
+        async def test_initial():
+            loop = asyncio.get_running_loop()
+            s1, s2 = socket.socketpair()
+            try:
+                s1.setblocking(False)
+                s2.setblocking(False)
+
+                class InitialEmptyProto(asyncio.BufferedProtocol):
+                    def get_buffer(self, sizehint):
+                        return make_empty()
+
+                    def buffer_updated(self, nbytes):
+                        pass
+
+                with pytest.raises(
+                    RuntimeError, match=r"get_buffer\(\) returned an empty buffer"
+                ):
+                    await loop.create_connection(InitialEmptyProto, sock=s1)
+            finally:
+                s1.close()
+                s2.close()
+
+        talyn.run(test_initial())
+
+        # 2. Empty buffer on second get_buffer (after data) must NOT fire
+        # eof_received; it must fail with RuntimeError to connection_lost and
+        # call_exception_handler.
+        async def test_rearm():
+            loop = asyncio.get_running_loop()
+            s1, s2 = socket.socketpair()
+            errors = []
+            lost_fut = loop.create_future()
+            eof_called = []
+            received = []
+
+            def exc_handler(_loop, ctx):
+                errors.append(ctx.get("exception"))
+
+            loop.set_exception_handler(exc_handler)
+
+            try:
+                s1.setblocking(False)
+                s2.setblocking(False)
+
+                class SecondEmptyProto(asyncio.BufferedProtocol):
+                    def __init__(self):
+                        self.calls = 0
+                        self.buf = bytearray(64)
+
+                    def get_buffer(self, sizehint):
+                        self.calls += 1
+                        if self.calls == 1:
+                            return self.buf
+                        return make_empty()
+
+                    def buffer_updated(self, nbytes):
+                        received.append(bytes(self.buf[:nbytes]))
+
+                    def eof_received(self):
+                        eof_called.append(True)
+                        return False
+
+                    def connection_lost(self, exc):
+                        if not lost_fut.done():
+                            lost_fut.set_result(exc)
+
+                transport, _ = await loop.create_connection(SecondEmptyProto, sock=s1)
+                s2.sendall(b"hello")
+                lost_exc = await asyncio.wait_for(lost_fut, timeout=2.0)
+
+                assert received == [b"hello"]
+                assert eof_called == []
+                assert isinstance(lost_exc, RuntimeError)
+                assert "get_buffer() returned an empty buffer" in str(lost_exc)
+                assert any(
+                    isinstance(e, RuntimeError)
+                    and "get_buffer() returned an empty buffer" in str(e)
+                    for e in errors
+                )
+                transport.close()
+            finally:
+                s2.close()
+
+        talyn.run(test_rearm())
+
+        # 3. Empty buffer during resume_reading() raises RuntimeError and
+        # leaves is_reading() == False.
+        async def test_resume():
+            loop = asyncio.get_running_loop()
+            s1, s2 = socket.socketpair()
+            try:
+                s1.setblocking(False)
+                s2.setblocking(False)
+
+                class ResumeEmptyProto(asyncio.BufferedProtocol):
+                    def __init__(self):
+                        self.return_empty = False
+                        self.buf = bytearray(64)
+
+                    def get_buffer(self, sizehint):
+                        if self.return_empty:
+                            return make_empty()
+                        return self.buf
+
+                    def buffer_updated(self, nbytes):
+                        pass
+
+                proto = ResumeEmptyProto()
+
+                def factory():
+                    return proto
+
+                transport, _ = await loop.create_connection(factory, sock=s1)
+                transport.pause_reading()
+                # Let the cancel CQE clear blocking_task_id
+                await asyncio.sleep(0.02)
+                proto.return_empty = True
+                with pytest.raises(
+                    RuntimeError, match=r"get_buffer\(\) returned an empty buffer"
+                ):
+                    transport.resume_reading()
+                assert transport.is_reading() is False
+                transport.close()
+            finally:
+                s2.close()
+
+        talyn.run(test_resume())
