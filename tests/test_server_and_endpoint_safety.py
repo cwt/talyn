@@ -251,3 +251,62 @@ def test_bug497_create_server_sock_uses_strict_address_parser() -> None:
     finally:
         loop.close()
         real.close()
+
+
+def test_bug498_create_server_flags_and_native_create_connection_kwargs() -> None:
+    """BUG-498: create_server must validate/apply flags (AI_NUMERICHOST and
+    unsupported bits), and native talyn_zig.Loop.create_connection must no
+    longer accept dead Python-only SSL kwargs."""
+    import socket
+    from talyn import talyn_zig
+
+    def make_proto() -> asyncio.Protocol:
+        return asyncio.Protocol()
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        # Supported flags (AI_ADDRCONFIG | AI_NUMERICHOST) work for numeric host.
+        srv = await loop.create_server(
+            make_proto,
+            "127.0.0.1",
+            0,
+            flags=socket.AI_ADDRCONFIG | socket.AI_NUMERICHOST,
+        )
+        try:
+            assert len(srv.sockets) >= 1
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        # AI_NUMERICHOST with non-numeric hostname must raise ValueError.
+        with pytest.raises(ValueError, match="AI_NUMERICHOST"):
+            await loop.create_server(
+                make_proto,
+                "localhost",
+                0,
+                flags=socket.AI_NUMERICHOST,
+            )
+
+        # Unsupported flag bits must raise ValueError.
+        with pytest.raises(ValueError, match="unsupported create_server flags"):
+            await loop.create_server(
+                make_proto,
+                "127.0.0.1",
+                0,
+                flags=1 << 20,
+            )
+
+        # Native create_connection no longer stores/accepts dead SSL kwargs.
+        for dead_kw in (
+            {"ssl": True},
+            {"server_hostname": "example.com"},
+            {"ssl_handshake_timeout": 5.0},
+            {"ssl_shutdown_timeout": 5.0},
+        ):
+            with pytest.raises((TypeError, ValueError)):
+                talyn_zig.Loop.create_connection(
+                    loop, make_proto, "127.0.0.1", 80, **dead_kw
+                )
+
+    talyn.run(main())

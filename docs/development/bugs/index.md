@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 479 |
-| Open | 4 |
+| Fixed | 480 |
+| Open | 3 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -533,6 +533,6 @@ Sorted by bug number. See individual bug files for details.
 | [495](495.md) | Five duplicated SSL protocol state machines have diverged fixes | Medium | Fixed |
 | [496](496.md) | Test-only Python pipe bridge, dispatch helpers, and legacy PseudoSocket | Low | Fixed |
 | [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Fixed |
-| [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Open |
+| [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Fixed |
 | [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Open |
 

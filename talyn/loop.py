@@ -1007,12 +1007,6 @@ class Loop(_Loop):
             kwargs["sock"] = sock
         if local_addr is not None:
             kwargs["local_addr"] = local_addr
-        if server_hostname is not None:
-            kwargs["server_hostname"] = server_hostname
-        if ssl_handshake_timeout is not None:
-            kwargs["ssl_handshake_timeout"] = ssl_handshake_timeout
-        if ssl_shutdown_timeout is not None:
-            kwargs["ssl_shutdown_timeout"] = ssl_shutdown_timeout
         if happy_eyeballs_delay is not None:
             kwargs["happy_eyeballs_delay"] = happy_eyeballs_delay
         if interleave is not None:

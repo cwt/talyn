@@ -477,7 +477,7 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
         tcp_port = tcp_srv.getsockname()[1]
 
         loop = Loop()
-        marker_hostname = "bug464.example.invalid"
+        marker_local_addr = ("127.0.0.1", 0)
 
         f_dgram = talyn_zig.Loop.create_datagram_endpoint(
             loop, make_dgram_proto, local_addr=("127.0.0.1", 0)
@@ -490,7 +490,7 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
             make_stream_proto,
             "127.0.0.1",
             tcp_port,
-            server_hostname=marker_hostname,
+            local_addr=marker_local_addr,
         )
 
         referents = gc.get_referents(loop)
@@ -498,7 +498,7 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
             assert fut in referents
         assert make_dgram_proto in referents
         assert make_stream_proto in referents
-        assert marker_hostname in referents
+        assert marker_local_addr in referents
 
         del referents
         loop.close()
@@ -516,8 +516,8 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
         port = blackhole_srv.getsockname()[1]
 
         loop = Loop()
-        marker_sni = "bug464-mcs-sni.invalid"
-        marker_timeout = object()
+        marker_local_addr = ("127.0.0.1", 0)
+        marker_delay = 0.2125
         seen_in_mcs = False
 
         async def check_mcs():
@@ -527,16 +527,15 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
                 make_stream_proto,
                 "localhost",
                 port,
-                server_hostname=marker_sni,
-                ssl_handshake_timeout=marker_timeout,
-                happy_eyeballs_delay=0.2,
+                local_addr=marker_local_addr,
+                happy_eyeballs_delay=marker_delay,
                 all_errors=True,
             )
             # Step once so try_resolv_host -> host_resolved -> create_socket_connection
             # runs; verify traversal at every step without crashing or over-visiting.
             for _ in range(5):
                 refs = gc.get_referents(loop)
-                if marker_sni in refs and marker_timeout in refs:
+                if marker_local_addr in refs and marker_delay in refs:
                     seen_in_mcs = True
                 gc.collect()
                 if fut.done():

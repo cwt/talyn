@@ -51,8 +51,8 @@ inline fn z_loop_create_connection(self: *LoopObject, args: []?PyObject, knames:
     try python_c.parse_vector_call_kwargs(
         knames,
         args.ptr + args.len,
-        &.{ "host\x00", "port\x00", "ssl\x00", "family\x00", "proto\x00", "flags\x00", "sock\x00", "local_addr\x00", "server_hostname\x00", "ssl_handshake_timeout\x00", "ssl_shutdown_timeout\x00", "happy_eyeballs_delay\x00", "interleave\x00", "all_errors\x00", "dns_timeout\x00" },
-        &.{ &creation_data.py_host, &creation_data.py_port, &creation_data.py_ssl, &creation_data.py_family, &creation_data.py_proto, &creation_data.py_flags, &py_sock, &creation_data.py_local_addr, &creation_data.py_server_hostname, &creation_data.py_ssl_handshake_timeout, &creation_data.py_ssl_shutdown_timeout, &creation_data.py_happy_eyeballs_delay, &creation_data.py_interleave, &creation_data.py_all_errors, &creation_data.py_dns_timeout },
+        &.{ "host\x00", "port\x00", "family\x00", "proto\x00", "flags\x00", "sock\x00", "local_addr\x00", "happy_eyeballs_delay\x00", "interleave\x00", "all_errors\x00", "dns_timeout\x00" },
+        &.{ &creation_data.py_host, &creation_data.py_port, &creation_data.py_family, &creation_data.py_proto, &creation_data.py_flags, &py_sock, &creation_data.py_local_addr, &creation_data.py_happy_eyeballs_delay, &creation_data.py_interleave, &creation_data.py_all_errors, &creation_data.py_dns_timeout },
     );
 
     var dns_timeout: ?Resolv.DnsTimeout = null;

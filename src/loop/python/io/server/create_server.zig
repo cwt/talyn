@@ -16,6 +16,15 @@ const FutureObject = Future.Python.FutureObject;
 const StreamServer = @import("../../../../transports/streamserver/main.zig");
 const Resolv = @import("../../../dns/resolv.zig");
 
+const AI_PASSIVE: i32 = 0x0001;
+const AI_CANONNAME: i32 = 0x0002;
+const AI_NUMERICHOST: i32 = 0x0004;
+const AI_V4MAPPED: i32 = 0x0008;
+const AI_ALL: i32 = 0x0010;
+const AI_ADDRCONFIG: i32 = 0x0020;
+const AI_NUMERICSERV: i32 = 0x0400;
+const AI_SUPPORTED: i32 = AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_V4MAPPED | AI_ALL | AI_ADDRCONFIG | AI_NUMERICSERV;
+
 const ServerCreationData = struct {
     py_host: ?PyObject = null,
     py_port: ?PyObject = null,
@@ -278,6 +287,19 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
 fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
     const hostname = try get_host_slice(creation_data);
 
+    // BUG-498: Validate and apply creation_data.py_flags instead of silently
+    // ignoring the flags keyword argument (mirroring create_connection/resolve.zig).
+    const ai_flags: i32 = if (creation_data.py_flags) |py_f| blk: {
+        if (python_c.is_none(py_f)) break :blk 0;
+        const v = python_c.PyLong_AsLong(py_f);
+        if (v == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
+        break :blk try utils.checkedNarrow(i32, v, "invalid flags\x00");
+    } else 0;
+    if ((ai_flags & ~AI_SUPPORTED) != 0) {
+        python_c.raise_python_value_error("unsupported create_server flags\x00");
+        return error.PythonError;
+    }
+
     const loop_data = utils.get_data_ptr(Loop, creation_data.loop.?);
     const allocator = loop_data.allocator;
 
@@ -293,11 +315,31 @@ fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
     if (hostname.len == 0) {
         const allow_ipv6 = loop_data.dns.ipv6_supported;
         var list: std.ArrayList(utils.Address) = .empty;
+        errdefer list.deinit(allocator);
         try list.append(allocator, utils.Address.initIp4(.{ 0, 0, 0, 0 }, 0));
         if (allow_ipv6) {
             try list.append(allocator, utils.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, 0, 0, 0));
         }
         server_data.address_list = try list.toOwnedSlice(allocator);
+        errdefer allocator.free(server_data.address_list.?);
+        const callback = CallbackManager.Callback{
+            .func = &create_server_socket,
+            .cleanup = null,
+            .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
+        };
+        try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
+        return;
+    }
+
+    if ((ai_flags & AI_NUMERICHOST) != 0) {
+        const numeric_addr = utils.Address.parseIp4(hostname, 0) catch
+            (utils.Address.parseIp6(hostname, 0) catch {
+                python_c.raise_python_value_error("AI_NUMERICHOST requires a numeric host\x00");
+                return error.PythonError;
+            });
+        server_data.address_list = try allocator.dupe(utils.Address, &.{numeric_addr});
+        errdefer allocator.free(server_data.address_list.?);
+
         const callback = CallbackManager.Callback{
             .func = &create_server_socket,
             .cleanup = null,
