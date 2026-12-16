@@ -443,6 +443,12 @@ fn poll_blocking_events(self: *Loop, mutex: *lock.Mutex, wait: bool, ready_queue
             // empty. Python may NOT be called inside this window (the GIL is
             // dropped): SignalInterrupt retries here; delivery happens in the
             // post-Restore PyErr_CheckSignals.
+            // BUG-458: Do NOT loop copy_cqes here when nevents ==
+            // blocking_ready_tasks.len (1024): copying a second batch into the
+            // same buffer before fetch_completed_tasks runs overwrites and
+            // permanently drops the first 1024 CQEs. nevents > 0 already skips
+            // parking below, and the post-restore while (nevents > 0) loop
+            // drains all subsequent full batches after consuming each one.
             nevents = 0;
             while (true) {
                 const n = self.io.ring.copy_cqes(blocking_ready_tasks, 0) catch |err| {
@@ -452,17 +458,6 @@ fn poll_blocking_events(self: *Loop, mutex: *lock.Mutex, wait: bool, ready_queue
                 };
                 nevents = n;
                 break;
-            }
-            while (nevents > 0 and nevents == blocking_ready_tasks.len) {
-                const n = self.io.ring.copy_cqes(blocking_ready_tasks, 0) catch |err| {
-                    if (err == error.SignalInterrupt) continue;
-                    // Full batch consumed; a partial error keeps the harvest
-                    // for the accounting pass below.
-                    park_err = err;
-                    break;
-                };
-                if (n == 0) break;
-                nevents = n;
             }
 
             if (nevents == 0 and park_err == null) {
