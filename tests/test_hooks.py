@@ -169,3 +169,71 @@ def test_bug361_add_hook_bounds():
             loop._add_hook(-7, hook_cb)
 
     talyn.run(main())
+
+
+def test_bug454_hook_cancels_later_hook_and_self_no_uaf():
+    """BUG-454: a hook cancelling a later hook (and freeing its HookHandle via GC)
+    must not UAF execute_hooks' traversal."""
+    import gc
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        events = []
+        handles = {}
+
+        def hook1():
+            events.append("h1")
+            h2 = handles.pop("h2", None)
+            if h2 is not None:
+                h2.cancel()
+                del h2
+                gc.collect()
+            h1 = handles.pop("h1", None)
+            if h1 is not None:
+                h1.cancel()
+
+        def hook2():
+            events.append("h2")
+
+        def hook3():
+            events.append("h3")
+            h3 = handles.pop("h3", None)
+            if h3 is not None:
+                h3.cancel()
+
+        handles["h1"] = loop._add_hook(0, hook1)
+        handles["h2"] = loop._add_hook(0, hook2)
+        handles["h3"] = loop._add_hook(0, hook3)
+
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        assert events == ["h1", "h3"]
+
+    talyn.run(main())
+
+
+def test_bug454_hook_readds_itself_no_infinite_loop():
+    """A hook that cancels and re-adds itself must not spin infinitely in one tick."""
+    async def main():
+        loop = asyncio.get_running_loop()
+        runs = 0
+        holder = [None]
+
+        def self_rescheduling():
+            nonlocal runs
+            runs += 1
+            if holder[0] is not None:
+                holder[0].cancel()
+                holder[0] = None
+            if runs < 3:
+                holder[0] = loop._add_hook(0, self_rescheduling)
+
+        holder[0] = loop._add_hook(0, self_rescheduling)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if holder[0] is not None:
+            holder[0].cancel()
+        assert runs == 3
+
+    talyn.run(main())

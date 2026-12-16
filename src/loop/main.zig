@@ -44,6 +44,11 @@ writer_watchers: WatchersBTree,
 prepare_hooks: HooksList,
 check_hooks: HooksList,
 idle_hooks: HooksList,
+// BUG-454: Per-list iteration depth and tombstone-dirty flags so remove_hook
+// called reentrantly from a hook callback defers unlink/free until the
+// outermost execute_hooks traversal finishes.
+hooks_iterating: [3]usize = .{ 0, 0, 0 },
+hooks_dirty: [3]bool = .{ false, false, false },
 
 ready_tasks_queue_max_capacity: usize,
 
@@ -99,6 +104,8 @@ pub fn init(self: *Loop, allocator: std.mem.Allocator, rtq_capacity: usize) !voi
     self.prepare_hooks = HooksList.init(allocator);
     self.check_hooks = HooksList.init(allocator);
     self.idle_hooks = HooksList.init(allocator);
+    self.hooks_iterating = .{ 0, 0, 0 };
+    self.hooks_dirty = .{ false, false, false };
     self.fs_watcher = .{};
     self.child_watcher = .{};
     self.unix_signals = .{};
@@ -230,6 +237,14 @@ pub const HookType = enum {
     idle,
 };
 
+pub fn get_hooks_list(self: *Loop, hook_type: HookType) *HooksList {
+    return switch (hook_type) {
+        .prepare => &self.prepare_hooks,
+        .check => &self.check_hooks,
+        .idle => &self.idle_hooks,
+    };
+}
+
 pub fn add_hook(self: *Loop, hook_type: HookType, callback: CallbackManager.Callback) !HooksList.Node {
     const mutex = &self.mutex;
     mutex.lock();
@@ -239,11 +254,7 @@ pub fn add_hook(self: *Loop, hook_type: HookType, callback: CallbackManager.Call
     // lists `release()` is concurrently freeing.
     if (!self.initialized) return error.LoopClosed;
 
-    const hooks = switch (hook_type) {
-        .prepare => &self.prepare_hooks,
-        .check => &self.check_hooks,
-        .idle => &self.idle_hooks,
-    };
+    const hooks = self.get_hooks_list(hook_type);
     const node = try hooks.create_new_node(callback);
     hooks.append_node(node);
     return node;
@@ -254,11 +265,22 @@ pub fn remove_hook(self: *Loop, hook_type: HookType, node: HooksList.Node) void 
     mutex.lock();
     defer mutex.unlock();
 
-    const hooks = switch (hook_type) {
-        .prepare => &self.prepare_hooks,
-        .check => &self.check_hooks,
-        .idle => &self.idle_hooks,
-    };
+    // BUG-454: Never free a hook node while execute_hooks is traversing this
+    // list — tombstone it in place (clearing payload/user_data/cleanup so GC
+    // traversal and later iterations skip it safely) and let the outermost
+    // execute_hooks unlink and free it on exit.
+    const idx = @intFromEnum(hook_type);
+    if (self.hooks_iterating[idx] > 0) {
+        if (node.data.data.cancelled()) return;
+        node.data.data.set_python(null);
+        node.data.data.set_cancelled(true);
+        node.data.data.user_data = null;
+        node.data.cleanup = null;
+        self.hooks_dirty[idx] = true;
+        return;
+    }
+
+    const hooks = self.get_hooks_list(hook_type);
     hooks.unlink_node(node) catch |err| std.log.warn("unlink_node failed: {s}", .{@errorName(err)});
     hooks.release_node(node);
 }
@@ -313,6 +335,76 @@ test "loop hooks" {
 
     try std.testing.expectEqual(@as(usize, 0), loop.prepare_hooks.len);
     try std.testing.expectEqual(@as(usize, 0), loop.check_hooks.len);
+}
+
+test "BUG-454 execute_hooks safe when hook removes later hook and self" {
+    const allocator = std.testing.allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+
+    try loop.init(allocator, 1024);
+    defer loop.release();
+
+    const State = struct {
+        loop: *Loop,
+        node1: ?HooksList.Node = null,
+        node2: ?HooksList.Node = null,
+        node3: ?HooksList.Node = null,
+        h1_calls: usize = 0,
+        h2_calls: usize = 0,
+        h3_calls: usize = 0,
+
+        fn cb1(data: *const CallbackManager.CallbackData) !void {
+            const st: *@This() = @ptrCast(@alignCast(data.user_data.?));
+            st.h1_calls += 1;
+            // Cancel the next hook AND self during iteration.
+            if (st.node2) |n2| {
+                st.node2 = null;
+                st.loop.remove_hook(.prepare, n2);
+            }
+            if (st.node1) |n1| {
+                st.node1 = null;
+                st.loop.remove_hook(.prepare, n1);
+            }
+        }
+
+        fn cb2(data: *const CallbackManager.CallbackData) !void {
+            const st: *@This() = @ptrCast(@alignCast(data.user_data.?));
+            st.h2_calls += 1;
+        }
+
+        fn cb3(data: *const CallbackManager.CallbackData) !void {
+            const st: *@This() = @ptrCast(@alignCast(data.user_data.?));
+            st.h3_calls += 1;
+        }
+    };
+
+    var st = State{ .loop = loop };
+    st.node1 = try loop.add_hook(.prepare, .{
+        .func = &State.cb1,
+        .cleanup = null,
+        .data = .{ .user_data = &st },
+    });
+    st.node2 = try loop.add_hook(.prepare, .{
+        .func = &State.cb2,
+        .cleanup = null,
+        .data = .{ .user_data = &st },
+    });
+    st.node3 = try loop.add_hook(.prepare, .{
+        .func = &State.cb3,
+        .cleanup = null,
+        .data = .{ .user_data = &st },
+    });
+
+    try Runner.execute_hooks(loop, .prepare);
+
+    try std.testing.expectEqual(@as(usize, 1), st.h1_calls);
+    try std.testing.expectEqual(@as(usize, 0), st.h2_calls);
+    try std.testing.expectEqual(@as(usize, 1), st.h3_calls);
+    try std.testing.expectEqual(@as(usize, 1), loop.prepare_hooks.len);
+
+    if (st.node3) |n3| loop.remove_hook(.prepare, n3);
+    try std.testing.expectEqual(@as(usize, 0), loop.prepare_hooks.len);
 }
 
 test "syscall optimization" {

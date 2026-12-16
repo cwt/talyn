@@ -251,11 +251,55 @@ fn dispatch_completion_batch(
     }
 }
 
-fn execute_hooks(hooks: *Loop.HooksList) !void {
+pub fn execute_hooks(self: *Loop, hook_type: Loop.HookType) !void {
+    const idx = @intFromEnum(hook_type);
+    const hooks = self.get_hooks_list(hook_type);
+
+    self.mutex.lock();
+    if (hooks.len == 0) {
+        self.mutex.unlock();
+        return;
+    }
+    self.hooks_iterating[idx] += 1;
     var node = hooks.first;
+    // Bound iteration to the snapshot tail so a hook that re-adds itself
+    // cannot spin indefinitely within the same tick.
+    const end_node = hooks.last;
+    self.mutex.unlock();
+
+    defer {
+        self.mutex.lock();
+        self.hooks_iterating[idx] -= 1;
+        if (self.hooks_iterating[idx] == 0 and self.hooks_dirty[idx]) {
+            self.hooks_dirty[idx] = false;
+            var cur = hooks.first;
+            while (cur) |n| {
+                const next = n.next;
+                if (n.data.data.cancelled()) {
+                    hooks.unlink_node(n) catch |err| std.log.warn("unlink_node failed: {s}", .{@errorName(err)});
+                    hooks.release_node(n);
+                }
+                cur = next;
+            }
+        }
+        self.mutex.unlock();
+    }
+
     while (node) |n| {
+        self.mutex.lock();
+        const cancelled = n.data.data.cancelled();
+        const cb = n.data;
+        self.mutex.unlock();
+
+        if (!cancelled) {
+            cb.func(&cb.data) catch continue;
+        }
+
+        if (n == end_node) break;
+
+        self.mutex.lock();
         node = n.next;
-        n.data.func(&n.data.data) catch continue;
+        self.mutex.unlock();
     }
 }
 
@@ -568,12 +612,12 @@ pub fn start(self: *Loop, loop_obj: *Loop.Python.LoopObject) !void {
         // Protocol methods may call loop.call_soon() which needs the mutex.
         try dispatch_completion_batch(self, loop_obj);
 
-        if (self.check_hooks.len != 0) try execute_hooks(&self.check_hooks);
+        if (self.check_hooks.len != 0) try execute_hooks(self, .check);
 
         const callbacks_executed = try call_once(ready_tasks_queue, ready_tasks_queue_max_capacity, loop_obj);
 
-        if (self.idle_hooks.len != 0) try execute_hooks(&self.idle_hooks);
-        if (self.prepare_hooks.len != 0) try execute_hooks(&self.prepare_hooks);
+        if (self.idle_hooks.len != 0) try execute_hooks(self, .idle);
+        if (self.prepare_hooks.len != 0) try execute_hooks(self, .prepare);
         wait_for_blocking_events = (callbacks_executed == 0 and self.idle_hooks.len == 0);
     }
 }

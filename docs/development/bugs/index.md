@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 435 |
-| Open | 48 |
+| Fixed | 436 |
+| Open | 47 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -489,7 +489,7 @@ Sorted by bug number. See individual bug files for details.
 | [451](451.md) | `talyn_module_exec` leaks heap type references when `PyModule_AddObject` fails | Medium | Fixed |
 | [452](452.md) | Stale `.orig` source copies inside `src/` mislead audits and recursive tooling | Low | False Positive |
 | [453](453.md) | `PyException_SetCause` steals exception ref and receives `PyTypeObject*` from `PyErr_Occurred` | Critical | Fixed |
-| [454](454.md) | `execute_hooks` use-after-free when a hook cancels a later hook | Critical | Open |
+| [454](454.md) | `execute_hooks` use-after-free when a hook cancels a later hook | Critical | Fixed |
 | [455](455.md) | Generic `tp_new` leaves fd sentinel 0 in StreamServer and SubprocessTransport | Critical | Open |
 | [456](456.md) | `create_socket_connection` uses future after creation-data deinit | Critical | Open |
 | [457](457.md) | Handle GC traversal visits stale `python_payload` pointers after clear | Critical | Open |

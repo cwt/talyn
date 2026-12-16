@@ -217,6 +217,9 @@ fn hook_callback(data: *const CallbackManager.CallbackData) !void {
         return;
     }
     const handle: *HookHandle = @ptrCast(@alignCast(data.user_data.?));
+    if (handle.cancelled) {
+        return;
+    }
     if (handle.callback) |cb| {
         const ret = python_c.PyObject_CallNoArgs(cb) orelse return error.PythonError;
         python_c.py_decref(ret);
