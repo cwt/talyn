@@ -957,3 +957,34 @@ def test_bug479_create_connection_family_proto_local_addr_and_flags() -> None:
         talyn.run(main())
     finally:
         stop.set()
+
+
+def test_bug478_sock_create_connection_cancelled_on_loop_close_resolves_future() -> None:
+    """BUG-478: closing a loop with a queued sock= create_connection callback
+    must resolve the connection future with RuntimeError (matching sibling
+    callbacks) without raising SystemError even when done callbacks exist."""
+    from talyn import talyn_zig
+
+    for attach_done_cb in (False, True):
+        s1, s2 = socket.socketpair()
+        s1.setblocking(False)
+        s2.setblocking(False)
+        loop = talyn.Loop()
+        cb_called = []
+
+        def on_done(f: asyncio.Future[Any]) -> None:
+            cb_called.append(f)
+
+        try:
+            fut = talyn_zig.Loop.create_connection(loop, EchoProtocol, sock=s1)
+            if attach_done_cb:
+                fut.add_done_callback(on_done)
+            loop.close()
+            assert fut.done()
+            assert isinstance(fut.exception(), RuntimeError)
+            assert cb_called == []
+        finally:
+            if not loop.is_closed():
+                loop.close()
+            s1.close()
+            s2.close()

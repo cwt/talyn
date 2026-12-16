@@ -94,7 +94,13 @@ pub fn create_transport_and_set_future_result(data: *const CallbackManager.Callb
             _ = std.os.linux.close(@intCast(transport_creation_data.socket_fd));
         }
     }
-    if (data.cancelled()) return;
+    if (data.cancelled()) {
+        // BUG-478: resolve the pending connection future consistently with
+        // sibling create_connection callbacks so loop.close() teardown does
+        // not leave it pending (BUG-462 clears any closed-loop callback error).
+        python_c.raise_python_runtime_error("Transport creation cancelled\x00");
+        return set_future_exception(error.PythonError, transport_creation_data.future);
+    }
 
     z_create_transport_and_set_future_result(&transport_creation_data) catch |err| {
         return set_future_exception(err, transport_creation_data.future);
