@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 457 |
-| Open | 26 |
+| Fixed | 458 |
+| Open | 25 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -508,7 +508,7 @@ Sorted by bug number. See individual bug files for details.
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Fixed |
 | [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Fixed |
 | [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Fixed |
-| [473](473.md) | Subprocess stream protocol duplicates pipe transports and leaks caches | Medium | Open |
+| [473](473.md) | Subprocess stream protocol duplicates pipe transports and leaks caches | Medium | Fixed |
 | [474](474.md) | `pidfd_exit_callback` reads uninitialized `siginfo_t` on WNOHANG no-state-change | High | Fixed |
 | [475](475.md) | Datagram heap receive buffer leaks if cleanup runs after loop close | Medium | Open |
 | [476](476.md) | `create_server` `sock=` dup fd leaks before StreamServer ownership | Medium | Open |

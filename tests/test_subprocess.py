@@ -413,15 +413,9 @@ def test_bug482_read_pipe_pause_reading_close_and_oserror() -> None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        # Note: grab the pipe transport actually driving reads (from
-        # _proto_pipe_transports or get_pipe_transport). Wait for first chunk.
+        # Wait for first chunk (which pauses reading via get_pipe_transport(1)).
         stdout_tr = await asyncio.wait_for(first_chunk, timeout=3.0)
-        # Also pause the reader inside _proto_pipe_transports if distinct
-        # (BUG-473 tracks deduplicating those caches).
-        for tr in getattr(transport, "_proto_pipe_transports", ()):
-            if getattr(tr, "_pipe_fd", None) == 1:
-                tr.pause_reading()
-                stdout_tr = tr
+        assert stdout_tr is transport.get_pipe_transport(1)
         assert stdout_tr.is_reading() is False
         count_while_paused = len(chunks)
         await asyncio.sleep(0.15)
@@ -453,11 +447,7 @@ def test_bug482_read_pipe_pause_reading_close_and_oserror() -> None:
             stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            read_tr = None
-            for t in getattr(tr2, "_proto_pipe_transports", ()):
-                if getattr(t, "_pipe_fd", None) == 1:
-                    read_tr = t
-                    break
+            read_tr = tr2.get_pipe_transport(1)
             assert read_tr is not None
             # Close raw fd behind its back and trigger _on_readable -> EBADF OSError
             os.close(read_tr._fd)
@@ -548,5 +538,100 @@ def test_bug482_write_pipe_write_eof_concurrent_flush_and_drain() -> None:
         out2 = await asyncio.wait_for(proc2.stdout.read(), timeout=3.0)
         assert out2 == b"PART1_PART2_"
         assert await asyncio.wait_for(proc2.wait(), timeout=3.0) == 0
+
+    talyn.run(main())
+
+
+def test_bug473_stream_protocol_no_duplicate_pipe_transports_and_unified_cache() -> None:
+    """BUG-473: SubprocessStreamProtocol with stdin=None must not create
+    duplicate pipe transports, and plain SubprocessProtocol must share one
+    unified pipe cache between get_pipe_transport() and close()."""
+    import sys
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        # 1. SubprocessStreamProtocol with stdin=None, stdout=PIPE, stderr=PIPE:
+        #    Must not fall through into duplicate pipe transport creation.
+        def make_stream_proto():
+            return asyncio.subprocess.SubprocessStreamProtocol(limit=65536, loop=loop)
+
+        tr, proto = await loop.subprocess_exec(
+            make_stream_proto,
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "for i in range(4):\n"
+            "    sys.stdout.buffer.write(f'o{i}\\n'.encode())\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    sys.stderr.buffer.write(f'e{i}\\n'.encode())\n"
+            "    sys.stderr.buffer.flush()\n"
+            "    time.sleep(0.02)\n",
+            stdin=None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert not hasattr(tr, "_proto_pipe_transports")
+        assert not hasattr(tr, "_pipe_transports")
+        assert tr.get_pipe_transport(0) is None
+        stdout_tr = tr.get_pipe_transport(1)
+        stderr_tr = tr.get_pipe_transport(2)
+        assert stdout_tr is not None
+        assert stderr_tr is not None
+        assert stdout_tr is proto.stdout._transport
+        assert stderr_tr is proto.stderr._transport
+        assert list(sorted(tr._pipes.keys())) == [1, 2]
+
+        # Pausing stdout_tr (the single transport) actually pauses reading.
+        line0 = await asyncio.wait_for(proto.stdout.readline(), timeout=3.0)
+        assert line0 == b"o0\n"
+        stdout_tr.pause_reading()
+        assert stdout_tr.is_reading() is False
+        stdout_tr.resume_reading()
+        assert stdout_tr.is_reading() is True
+
+        rest_out = await asyncio.wait_for(proto.stdout.read(), timeout=3.0)
+        rest_err = await asyncio.wait_for(proto.stderr.read(), timeout=3.0)
+        assert rest_out == b"o1\no2\no3\n"
+        assert rest_err == b"e0\ne1\ne2\ne3\n"
+        tr.close()
+        assert stdout_tr.is_closing() is True
+        assert stderr_tr.is_closing() is True
+
+        # 2. Plain SubprocessProtocol: get_pipe_transport returns the exact
+        #    same cached transport driving pipe_data_received, and close()
+        #    closes all cached transports.
+        got_chunks: list[bytes] = []
+        done_fut = loop.create_future()
+
+        class PlainProto(asyncio.SubprocessProtocol):
+            def pipe_data_received(self, fd, data):
+                if fd == 1:
+                    got_chunks.append(data)
+
+            def pipe_connection_lost(self, fd, exc):
+                if fd == 1 and not done_fut.done():
+                    done_fut.set_result(exc)
+
+        tr2, _proto2 = await loop.subprocess_exec(
+            PlainProto,
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'ok'); sys.stdout.buffer.flush()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        assert not hasattr(tr2, "_proto_pipe_transports")
+        p0 = tr2.get_pipe_transport(0)
+        p1 = tr2.get_pipe_transport(1)
+        assert p0 is not None and p1 is not None
+        assert tr2.get_pipe_transport(0) is p0
+        assert tr2.get_pipe_transport(1) is p1
+        await asyncio.wait_for(done_fut, timeout=3.0)
+        assert b"".join(got_chunks) == b"ok"
+        tr2.close()
+        assert p0.is_closing() is True
+        assert p1.is_closing() is True
 
     talyn.run(main())

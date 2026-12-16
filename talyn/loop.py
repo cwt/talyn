@@ -2452,11 +2452,13 @@ class Loop(_Loop):
                             self._close_stdin_and_notify(None)
 
             class _TransportWrapper:
-                def __init__(self, transport, outer_protocol=None):
+                def __init__(self, transport, outer_protocol=None, pre_pipes=None):
                     self._transport = transport
                     self._popen = popen
                     self._outer_protocol = outer_protocol
-                    self._pipe_transports = {}
+                    # BUG-473: Single unified fd -> pipe transport cache across
+                    # pre-created (mocked), eager, and lazy pipe transports.
+                    self._pipes = dict(pre_pipes) if pre_pipes else {}
 
                 def __getattr__(self, name):
                     return getattr(self._transport, name)
@@ -2469,18 +2471,20 @@ class Loop(_Loop):
                         return getter(name, default)
                     return default
 
-
                 def get_pipe_transport(self, fd):
-                    if hasattr(self, "_pipes") and fd in self._pipes:
+                    if fd in self._pipes:
                         return self._pipes[fd]
-                    cached = self._pipe_transports.get(fd)
-                    if cached is not None:
-                        return cached
+                    if popen is None:
+                        return None
                     if fd == 0 and popen.stdin is not None:
+                        if getattr(popen.stdin, "closed", False):
+                            return None
                         tr = _WritePipeTransport(
                             outer_self, popen.stdin.fileno(), popen
                         )
                     elif fd == 1 and popen.stdout is not None:
+                        if getattr(popen.stdout, "closed", False):
+                            return None
                         tr = _ReadPipeTransport(
                             outer_self,
                             popen.stdout.fileno(),
@@ -2488,6 +2492,8 @@ class Loop(_Loop):
                             file_obj=popen.stdout,
                         )
                     elif fd == 2 and popen.stderr is not None:
+                        if getattr(popen.stderr, "closed", False):
+                            return None
                         tr = _ReadPipeTransport(
                             outer_self,
                             popen.stderr.fileno(),
@@ -2498,33 +2504,27 @@ class Loop(_Loop):
                         return None
                     if self._outer_protocol is not None:
                         tr.set_protocol(self._outer_protocol)
-                    self._pipe_transports[fd] = tr
+                    self._pipes[fd] = tr
                     return tr
 
                 def is_closing(self):
                     return self._transport.is_closing()
 
                 def close(self):
-                    # BUG-472: Close all pipe transports across every cache
-                    # (deduplicated) before closing underlying Popen streams
-                    # and the native transport.
+                    # BUG-472/BUG-473: Close every pipe transport in the unified
+                    # cache before closing any remaining Popen streams and the
+                    # native subprocess transport.
                     seen: set[int] = set()
-                    pipe_iterables = (
-                        getattr(self, "_pipes", {}).values(),
-                        self._pipe_transports.values(),
-                        getattr(self, "_proto_pipe_transports", ()),
-                    )
-                    for iterable in pipe_iterables:
-                        for tr in iterable:
-                            if tr is None or id(tr) in seen:
-                                continue
-                            seen.add(id(tr))
-                            try:
-                                tr.close()
-                            except Exception:
-                                logger.exception(
-                                    "TransportWrapper.close: child transport close failed"
-                                )
+                    for tr in list(self._pipes.values()):
+                        if tr is None or id(tr) in seen:
+                            continue
+                        seen.add(id(tr))
+                        try:
+                            tr.close()
+                        except Exception:
+                            logger.exception(
+                                "TransportWrapper.close: child transport close failed"
+                            )
                     if popen is not None:
                         for pipe in (popen.stdin, popen.stdout, popen.stderr):
                             if pipe is not None and not getattr(pipe, "closed", False):
@@ -2583,9 +2583,10 @@ class Loop(_Loop):
 
                     def connection_made(self, transport):
                         wrapper = _TransportWrapper(
-                            transport, outer_protocol=self._proto
+                            transport,
+                            outer_protocol=self._proto,
+                            pre_pipes=pre_pipes,
                         )
-                        wrapper._pipes = pre_pipes
                         self._transport_holder[0] = wrapper
                         self._shared_wrapper = wrapper
                         # Wire the bridge target for the pre-created pipe
@@ -2598,8 +2599,6 @@ class Loop(_Loop):
                         # worker thread (so the event loop isn't blocked
                         # when the kernel pipe buffer is full and that
                         # surfaces BrokenPipeError when the child exited).
-                        # Only do this when the protocol is a stream
-                        # protocol (has stdin/stdout/stderr attributes).
                         inner_proto = getattr(self._proto, "stdin", None)
                         if inner_proto is not None:
                             inner_tr = getattr(inner_proto, "_transport", None)
@@ -2621,46 +2620,34 @@ class Loop(_Loop):
                                     await loop.run_in_executor(None, inner_tr.flush)
 
                                 self._proto._drain_helper = _patched_drain_helper
-                        else:
-                            # The protocol is a plain SubprocessProtocol
-                            # (not a SubprocessStreamProtocol). Set up
-                            # pipe readers/writers ourselves that call
-                            # pipe_data_received and pipe_connection_lost
-                            # directly on the user's protocol.
-                            proto_pipe_transports: list = []
-                            pipe_specs = []
-                            if popen is not None:
-                                # stdout → child fd 1
-                                if getattr(popen, "stdout", None) is not None:
-                                    pipe_specs.append((1, popen.stdout))
-                                # stderr → child fd 2
-                                if getattr(popen, "stderr", None) is not None:
-                                    pipe_specs.append((2, popen.stderr))
-                                # stdin → child fd 0
-                                if getattr(popen, "stdin", None) is not None:
-                                    pipe_specs.append((0, popen.stdin))
-                            for child_fd, file_obj in pipe_specs:
-                                try:
-                                    parent_fd = file_obj.fileno()
-                                except Exception:
-                                    continue
-                                # If the file object is a BufferedReader
-                                # it's a read pipe; BufferedWriter is
-                                # a write pipe.
-                                if hasattr(file_obj, "read"):
-                                    tr = _ReadPipeTransport(
-                                        outer_self,
-                                        parent_fd,
-                                        child_fd,
-                                        file_obj=file_obj,
-                                    )
-                                else:
-                                    tr = _WritePipeTransport(
-                                        outer_self, parent_fd, popen
-                                    )
-                                tr.set_protocol(self._proto)
-                                proto_pipe_transports.append(tr)
-                            wrapper._proto_pipe_transports = proto_pipe_transports
+                        # BUG-473: Detect SubprocessStreamProtocol by type
+                        # (not by `stdin is not None`, which is False when
+                        # stdin=None) and populate any remaining uncached pipe
+                        # transports through the single unified cache so plain
+                        # SubprocessProtocol receives pipe events without ever
+                        # creating duplicate transports or leaking watchers.
+                        is_stream_proto = isinstance(
+                            self._proto, asyncio.subprocess.SubprocessStreamProtocol
+                        )
+                        if (
+                            not is_stream_proto
+                            and not wrapper.is_closing()
+                            and popen is not None
+                        ):
+                            for child_fd, file_obj in (
+                                (1, getattr(popen, "stdout", None)),
+                                (2, getattr(popen, "stderr", None)),
+                                (0, getattr(popen, "stdin", None)),
+                            ):
+                                if file_obj is not None and child_fd not in wrapper._pipes:
+                                    try:
+                                        wrapper.get_pipe_transport(child_fd)
+                                    except Exception:
+                                        logger.debug(
+                                            "subprocess_exec: pipe transport setup failed for fd %s",
+                                            child_fd,
+                                            exc_info=True,
+                                        )
 
                     def connection_lost(self, exc):
                         try:
@@ -2692,7 +2679,9 @@ class Loop(_Loop):
             # from outside the protocol_factory closure.
             wrapper = protocol_wrapper._shared_wrapper
             if wrapper is None:
-                wrapper = _TransportWrapper(transport, outer_protocol=user_protocol)
+                wrapper = _TransportWrapper(
+                    transport, outer_protocol=user_protocol, pre_pipes=pre_pipes
+                )
             # BUG-471: Return the user's actual protocol instance, not the
             # internal _ProtocolWrapper.
             return wrapper, user_protocol
