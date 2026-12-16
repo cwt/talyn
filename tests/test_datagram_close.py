@@ -156,3 +156,35 @@ def test_bug367_datagram_close_then_rebind_same_port():
         sock.bind(("127.0.0.1", port))
     finally:
         sock.close()
+
+
+def test_bug475_heap_datagram_transports_cleaned_on_and_after_loop_close():
+    """BUG-475: Exhausting RegisteredBufferPool.SlotCount (16) forces
+    subsequent DatagramTransports onto heap-allocated 64 KiB receive buffers.
+    Closing the loop before closing/GCing those transports must cleanly free
+    their buffers without crashing or leaking."""
+    import gc
+
+    class NoopDatagramProtocol(asyncio.DatagramProtocol):
+        def datagram_received(self, data, addr) -> None:
+            pass
+
+    loop = talyn.Loop()
+    loop.set_debug(False)
+    transports = []
+
+    async def create_many() -> None:
+        # > 16 concurrent transports guarantees heap-allocated receive buffers.
+        for _ in range(24):
+            tr, _proto = await loop.create_datagram_endpoint(
+                NoopDatagramProtocol, local_addr=("127.0.0.1", 0)
+            )
+            transports.append(tr)
+
+    loop.run_until_complete(create_many())
+    # Close loop while all 24 transports (including heap-backed ones) are open.
+    loop.close()
+    # Now drop references and collect after loop.close() (datagram_dealloc).
+    transports.clear()
+    del loop
+    gc.collect()

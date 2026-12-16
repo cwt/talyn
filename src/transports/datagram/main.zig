@@ -62,17 +62,24 @@ pub fn cleanup_resources(instance: *DatagramTransportObject) void {
         instance.buffer_ptr = null;
         instance.buffer_len = 0;
     } else if (instance.buffer_len > 0) {
-        if (instance.loop) |loop| {
-            const loop_obj: *LoopObject = @ptrCast(@alignCast(loop));
-            const loop_data = utils.get_data_ptr(Loop, loop_obj);
-            if (loop_data.initialized) {
-                if (instance.buffer_ptr) |ptr| {
-                    loop_data.allocator.free(ptr[0..instance.buffer_len]);
-                }
+        // BUG-475: Always free heap-allocated receive buffers even when
+        // loop_data.initialized is false (e.g. during or after loop.close()).
+        // Only io_uring fixed-file/registered-buffer unregistrations above
+        // depend on an active ring; loop_data.allocator remains valid for the
+        // lifetime of the LoopObject (which `instance.loop` holds a strong
+        // reference to).
+        if (instance.buffer_ptr) |ptr| {
+            const len = instance.buffer_len;
+            instance.buffer_ptr = null;
+            instance.buffer_len = 0;
+            if (instance.loop) |loop| {
+                const loop_obj: *LoopObject = @ptrCast(@alignCast(loop));
+                const loop_data = utils.get_data_ptr(Loop, loop_obj);
+                loop_data.allocator.free(ptr[0..len]);
             }
+        } else {
+            instance.buffer_len = 0;
         }
-        instance.buffer_ptr = null;
-        instance.buffer_len = 0;
     }
 }
 
@@ -398,4 +405,34 @@ test "BUG-350: tp_alloc-zeroed datagram transport must not release buffer slot 0
     // Restore the pool state (release everything but keep the held slot;
     // the loop release below tears the pool down anyway).
     for (leases[0..n]) |index| loop_data.io.buffer_pool.release(index);
+}
+
+test "BUG-475: cleanup_resources frees heap receive buffer even after loop.close()" {
+    var loop_obj: Loop.Python.LoopObject = undefined;
+    @memset(std.mem.asBytes(&loop_obj), 0);
+    const loop_data = utils.get_data_ptr(Loop, &loop_obj);
+    try loop_data.init(std.testing.allocator, 64);
+
+    // Simulate a heap-backed DatagramTransport (registered buffer pool
+    // exhausted or unavailable).
+    const heap_buf = try loop_data.allocator.alloc(u8, 65536);
+    var transport = std.mem.zeroes(DatagramTransportObject);
+    transport.fd = -1;
+    transport.fixed_buffer_index = -1;
+    transport.loop = @ptrCast(&loop_obj);
+    transport.buffer_ptr = heap_buf.ptr;
+    transport.buffer_len = heap_buf.len;
+
+    // Close the loop first (sets loop_data.initialized = false).
+    loop_data.release();
+    try std.testing.expect(!loop_data.initialized);
+
+    // cleanup_resources must still free the 64 KiB heap buffer using
+    // loop_data.allocator (std.testing.allocator fails the test on any leak).
+    cleanup_resources(&transport);
+    try std.testing.expect(transport.buffer_ptr == null);
+    try std.testing.expectEqual(@as(usize, 0), transport.buffer_len);
+
+    // Idempotent second call must be a safe no-op.
+    cleanup_resources(&transport);
 }
