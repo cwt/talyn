@@ -205,7 +205,7 @@ inline fn z_task_init(self: *PythonTaskObject, args: ?PyObject, kwargs: ?PyObjec
     var name: ?PyObject = null;
     var context: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "OO|$OO\x00", @ptrCast(&kwlist), &coro, &py_loop, &name, &context) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "OO|$OO\x00", @ptrCast(&kwlist), &coro, &py_loop, &name, &context) == 0) {
         return error.PythonError;
     }
 
@@ -236,7 +236,9 @@ inline fn z_task_init(self: *PythonTaskObject, args: ?PyObject, kwargs: ?PyObjec
 
     if (name) |v| {
         if (python_c.is_none(v)) {
-            python_c.py_decref_and_set_null(&name);
+            // BUG-295 / BUG-488: `name` from PyArg_ParseTupleAndKeywords is a
+            // borrowed reference; clear the local pointer without decref.
+            name = null;
         } else if (!python_c.unicode_check(v)) {
             name = python_c.PyObject_Str(v) orelse return error.PythonError;
         } else {

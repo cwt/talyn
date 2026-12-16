@@ -685,3 +685,26 @@ def test_bug485_reentrant_finalizer_sees_detached_pointer_on_decref() -> None:
     finally:
         handle_box.clear()
         loop.close()
+
+
+def test_bug488_task_init_name_none_and_invalid_args() -> None:
+    """BUG-488 / BUG-295: Task(..., name=None) must clear borrowed None without
+    decref and lazily generate a Talyn.Task_* name; invalid Task() arguments
+    must raise TypeError instead of crashing on PyArg_ParseTupleAndKeywords."""
+    import talyn
+    from talyn import talyn_zig
+
+    loop = Loop()
+    try:
+
+        async def noop() -> int:
+            return 42
+
+        task = talyn.Task(noop(), loop=loop, name=None)
+        assert task.get_name().startswith("Talyn.Task_")
+        assert loop.run_until_complete(task) == 42
+
+        with pytest.raises(TypeError):
+            talyn_zig.Task()
+    finally:
+        loop.close()
