@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 453 |
-| Open | 30 |
+| Fixed | 454 |
+| Open | 29 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -507,7 +507,7 @@ Sorted by bug number. See individual bug files for details.
 | [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Fixed |
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Fixed |
 | [471](471.md) | `subprocess_exec` swallows protocol-factory errors and returns wrapper | High | Fixed |
-| [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Open |
+| [472](472.md) | `SubprocessTransport` missing `is_closing` and close without `connection_lost` | High | Fixed |
 | [473](473.md) | Subprocess stream protocol duplicates pipe transports and leaks caches | Medium | Open |
 | [474](474.md) | `pidfd_exit_callback` reads uninitialized `siginfo_t` on WNOHANG no-state-change | High | Open |
 | [475](475.md) | Datagram heap receive buffer leaks if cleanup runs after loop close | Medium | Open |

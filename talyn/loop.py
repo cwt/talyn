@@ -2170,6 +2170,7 @@ class Loop(_Loop):
                     self._closing = False
                     self._closed = False
                     self._eof = False
+                    self._lost_notified = False
                     self._loop.add_reader(fd, self._on_readable)
 
                 def set_protocol(self, protocol):
@@ -2195,6 +2196,19 @@ class Loop(_Loop):
                     except Exception:
                         logger.exception("ReadPipeTransport.resume_reading failed")
 
+                def _notify_connection_lost(self, exc):
+                    if self._lost_notified:
+                        return
+                    self._lost_notified = True
+                    proto = self._protocol
+                    if proto is not None:
+                        try:
+                            proto.pipe_connection_lost(self._pipe_fd, exc)
+                        except Exception:
+                            logger.exception(
+                                "ReadPipeTransport: pipe_connection_lost failed"
+                            )
+
                 def close(self):
                     if self._closed:
                         return
@@ -2204,6 +2218,10 @@ class Loop(_Loop):
                         self._loop.remove_reader(self._fd)
                     except Exception:
                         logger.exception("ReadPipeTransport.close failed")
+                    if not self._loop.is_closed():
+                        self._loop.call_soon(self._notify_connection_lost, None)
+                    else:
+                        self._notify_connection_lost(None)
 
                 def _on_readable(self):
                     if self._eof or self._closed:
@@ -2237,13 +2255,7 @@ class Loop(_Loop):
                             logger.exception(
                                 "ReadPipeTransport._on_readable: remove_reader on EOF failed"
                             )
-                        if proto is not None:
-                            try:
-                                proto.pipe_connection_lost(self._pipe_fd, None)
-                            except Exception:
-                                logger.exception(
-                                    "ReadPipeTransport._on_readable: pipe_connection_lost failed"
-                                )
+                        self._notify_connection_lost(None)
                         return
                     if proto is not None:
                         try:
@@ -2280,6 +2292,7 @@ class Loop(_Loop):
                     self._buffer = bytearray()
                     self._closing = False
                     self._closed = False
+                    self._lost_notified = False
 
                 def set_protocol(self, protocol):
                     self._protocol = protocol
@@ -2290,6 +2303,19 @@ class Loop(_Loop):
                 def is_closing(self):
                     return self._closing or self._closed
 
+                def _notify_connection_lost(self, exc):
+                    if self._lost_notified:
+                        return
+                    self._lost_notified = True
+                    proto = self._protocol
+                    if proto is not None:
+                        try:
+                            proto.pipe_connection_lost(0, exc)
+                        except Exception:
+                            logger.exception(
+                                "WritePipeTransport: pipe_connection_lost failed"
+                            )
+
                 def close(self):
                     if self._closed:
                         return
@@ -2299,6 +2325,10 @@ class Loop(_Loop):
                         self._popen.stdin.close()
                     except Exception:
                         logger.exception("WritePipeTransport.close: stdin close failed")
+                    if not self._loop.is_closed():
+                        self._loop.call_soon(self._notify_connection_lost, None)
+                    else:
+                        self._notify_connection_lost(None)
 
                 def can_write_eof(self):
                     return True
@@ -2359,13 +2389,36 @@ class Loop(_Loop):
                     return self._transport.is_closing()
 
                 def close(self):
-                    for tr in getattr(self, "_proto_pipe_transports", ()):
-                        try:
-                            tr.close()
-                        except Exception:
-                            logger.exception(
-                                "TransportWrapper.close: child transport close failed"
-                            )
+                    # BUG-472: Close all pipe transports across every cache
+                    # (deduplicated) before closing underlying Popen streams
+                    # and the native transport.
+                    seen: set[int] = set()
+                    pipe_iterables = (
+                        getattr(self, "_pipes", {}).values(),
+                        self._pipe_transports.values(),
+                        getattr(self, "_proto_pipe_transports", ()),
+                    )
+                    for iterable in pipe_iterables:
+                        for tr in iterable:
+                            if tr is None or id(tr) in seen:
+                                continue
+                            seen.add(id(tr))
+                            try:
+                                tr.close()
+                            except Exception:
+                                logger.exception(
+                                    "TransportWrapper.close: child transport close failed"
+                                )
+                    if popen is not None:
+                        for pipe in (popen.stdin, popen.stdout, popen.stderr):
+                            if pipe is not None and not getattr(pipe, "closed", False):
+                                try:
+                                    pipe.close()
+                                except Exception:
+                                    logger.debug(
+                                        "TransportWrapper.close: popen pipe close failed",
+                                        exc_info=True,
+                                    )
                     self._transport.close()
 
                 def get_pid(self):

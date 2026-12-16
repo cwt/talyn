@@ -18,6 +18,7 @@ pub const SubprocessTransportObject = extern struct {
     pidfd_task_id: usize,
     pidfd: std.posix.fd_t,
     closed: bool,
+    connection_lost_notified: bool,
 };
 
 /// BUG-366: closes the transport's pidfd if it is still open and clears
@@ -45,6 +46,7 @@ fn subprocess_new(@"type": ?*python_c.PyTypeObject, _: ?PyObject, _: ?PyObject) 
     instance.pidfd_task_id = 0;
     instance.pidfd = -1;
     instance.closed = true;
+    instance.connection_lost_notified = true;
     return @ptrCast(instance);
 }
 
@@ -215,21 +217,39 @@ fn subprocess_get_extra_info(self: ?*SubprocessTransportObject, args: ?PyObject,
     return python_c.get_py_none();
 }
 
+fn subprocess_is_closing(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c) ?PyObject {
+    return python_c.PyBool_FromLong(@intCast(@intFromBool(self.?.closed)));
+}
+
 fn subprocess_close(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
     if (!instance.closed) {
         instance.closed = true;
-        if (instance.pidfd_task_id > 0) {
+
+        // BUG-472: Follow CPython BaseSubprocessTransport.close() semantics.
+        // If the child is still running, send SIGKILL and keep the pidfd
+        // watcher armed while the loop is open so pidfd_exit_callback reaps
+        // the child, populates returncode, closes pidfd, and delivers
+        // process_exited + connection_lost(None) once (unblocking proc.wait()).
+        if (instance.returncode == null and instance.pid > 0) {
+            _ = std.os.linux.kill(instance.pid, std.os.linux.SIG.KILL);
+        }
+
+        const loop_alive = blk: {
             if (instance.loop) |py_loop| {
                 const loop_obj: *LoopObject = @ptrCast(py_loop);
                 const loop_data = utils.get_data_ptr(Loop, loop_obj);
-                _ = loop_data.io.queue(.{ .CancelIO = instance.pidfd_task_id }) catch |err| std.log.warn("queue cancel failed: {s}", .{@errorName(err)});
+                break :blk loop_data.initialized;
             }
-            instance.pidfd_task_id = 0;
-        }
-        if (instance.pidfd >= 0) {
-            _ = std.os.linux.close(instance.pidfd);
-            instance.pidfd = -1;
+            break :blk false;
+        };
+
+        if (!loop_alive or instance.pidfd_task_id == 0) {
+            if (instance.pidfd_task_id > 0) {
+                instance.pidfd_task_id = 0;
+            }
+            close_pidfd(instance);
+            dispatch_subprocess_connection_lost_once(instance);
         }
     }
     return python_c.get_py_none();
@@ -260,6 +280,7 @@ const SubprocessMethods: []const python_c.PyMethodDef = &[_]python_c.PyMethodDef
     .{ .ml_name = "send_signal", .ml_meth = @ptrCast(&subprocess_send_signal), .ml_doc = "Send signal.", .ml_flags = python_c.METH_O },
     .{ .ml_name = "get_pipe_transport", .ml_meth = @ptrCast(&subprocess_get_pipe_transport), .ml_doc = "Get pipe transport for fd.", .ml_flags = python_c.METH_O },
     .{ .ml_name = "get_extra_info", .ml_meth = @ptrCast(&subprocess_get_extra_info), .ml_doc = "Get extra info.", .ml_flags = python_c.METH_VARARGS | python_c.METH_KEYWORDS },
+    .{ .ml_name = "is_closing", .ml_meth = @ptrCast(&subprocess_is_closing), .ml_doc = "Return True if the transport is closing or closed.", .ml_flags = python_c.METH_NOARGS },
     .{ .ml_name = "close", .ml_meth = @ptrCast(&subprocess_close), .ml_doc = "Close.", .ml_flags = python_c.METH_NOARGS },
     .{ .ml_name = null, .ml_meth = null, .ml_doc = null, .ml_flags = 0 },
 };
@@ -306,36 +327,10 @@ fn cleanup_pidfd(ptr: ?*anyopaque) void {
     python_c.py_decref(@ptrCast(transport));
 }
 
-fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) void {
+fn dispatch_subprocess_connection_lost_once(transport: *SubprocessTransportObject) void {
+    if (transport.connection_lost_notified) return;
+    transport.connection_lost_notified = true;
     if (transport.protocol) |proto| {
-        const pe = python_c.PyObject_GetAttrString(proto, "process_exited\x00");
-        if (pe) |v| {
-            defer python_c.py_decref(v);
-            const r1 = python_c.PyObject_CallNoArgs(v);
-            if (r1) |rv| {
-                python_c.py_decref(rv);
-            } else {
-                if (python_c.PyErr_GetRaisedException()) |e| {
-                    defer python_c.py_decref(e);
-                    const ctx = python_c.PyDict_New();
-                    if (ctx) |c| {
-                        defer python_c.py_decref(c);
-                        const msg = python_c.PyUnicode_FromString("Exception in subprocess process_exited callback\x00");
-                        if (msg) |m| {
-                            _ = python_c.PyDict_SetItemString(c, "message\x00", m);
-                            python_c.py_decref(m);
-                        }
-                        _ = python_c.PyDict_SetItemString(c, "exception\x00", e);
-                        if (transport.loop) |loop_obj| {
-                            const ret = python_c.PyObject_CallMethod(loop_obj, "call_exception_handler\x00", "O\x00", c);
-                            if (ret) |r| python_c.py_decref(r) else python_c.PyErr_Clear();
-                        }
-                    }
-                }
-            }
-        } else {
-            python_c.PyErr_Clear();
-        }
         const cl = python_c.PyObject_GetAttrString(proto, "connection_lost\x00");
         if (cl) |v| {
             defer python_c.py_decref(v);
@@ -367,6 +362,40 @@ fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) voi
     }
 }
 
+fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) void {
+    if (transport.protocol) |proto| {
+        const pe = python_c.PyObject_GetAttrString(proto, "process_exited\x00");
+        if (pe) |v| {
+            defer python_c.py_decref(v);
+            const r1 = python_c.PyObject_CallNoArgs(v);
+            if (r1) |rv| {
+                python_c.py_decref(rv);
+            } else {
+                if (python_c.PyErr_GetRaisedException()) |e| {
+                    defer python_c.py_decref(e);
+                    const ctx = python_c.PyDict_New();
+                    if (ctx) |c| {
+                        defer python_c.py_decref(c);
+                        const msg = python_c.PyUnicode_FromString("Exception in subprocess process_exited callback\x00");
+                        if (msg) |m| {
+                            _ = python_c.PyDict_SetItemString(c, "message\x00", m);
+                            python_c.py_decref(m);
+                        }
+                        _ = python_c.PyDict_SetItemString(c, "exception\x00", e);
+                        if (transport.loop) |loop_obj| {
+                            const ret = python_c.PyObject_CallMethod(loop_obj, "call_exception_handler\x00", "O\x00", c);
+                            if (ret) |r| python_c.py_decref(r) else python_c.PyErr_Clear();
+                        }
+                    }
+                }
+            }
+        } else {
+            python_c.PyErr_Clear();
+        }
+    }
+    dispatch_subprocess_connection_lost_once(transport);
+}
+
 fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     const transport: *SubprocessTransportObject = @ptrCast(@alignCast(data.user_data.?));
     var success = false;
@@ -378,13 +407,11 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     // before any Python runs so close() cannot CancelIO the new occupant.
     transport.pidfd_task_id = 0;
 
-    if (data.cancelled() or transport.closed) {
+    if (data.cancelled()) {
         // BUG-366: close the pidfd before dropping the transport
         // reference — nothing after the callback/cleanup can close it
         // (dealloc used to not), so a cancelled watcher (loop close while
         // the subprocess is still running) leaked the descriptor forever.
-        // subprocess_close() already closed it for the `closed` half —
-        // the >= 0 guard makes this a no-op there.
         close_pidfd(transport);
         success = true;
         return;
@@ -504,6 +531,7 @@ pub fn new_with_pid(protocol: PyObject, loop: *LoopObject, pid: std.posix.pid_t)
     self.pidfd_task_id = 0;
     self.pidfd = -1;
     self.closed = false;
+    self.connection_lost_notified = false;
 
     return self;
 }

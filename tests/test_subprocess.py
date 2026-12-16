@@ -318,3 +318,46 @@ def test_bug471_subprocess_exec_returns_user_protocol_not_wrapper() -> None:
         transport.close()
 
     talyn.run(main())
+
+
+def test_bug472_subprocess_transport_is_closing_and_close_notifies_waiters() -> None:
+    """BUG-472: SubprocessTransport must implement is_closing(), and close()
+    must close all pipe transports, terminate/reap a running child, deliver
+    connection_lost(None) once, and unblock proc.wait() and stdin.wait_closed()."""
+    import sys
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        # 1. Low-level subprocess_exec: is_closing() works and close() on a
+        #    running child kills, reaps, and delivers connection_lost once.
+        transport, protocol = await loop.subprocess_exec(
+            SubprocessProtocolStub, "/usr/bin/sleep", "30"
+        )
+        assert transport.is_closing() is False
+        transport.close()
+        assert transport.is_closing() is True
+        await asyncio.wait_for(protocol.closed, timeout=3.0)
+        assert transport.get_returncode() is not None
+        assert transport.get_returncode() < 0
+        # Idempotent second close must not re-fire connection_lost.
+        transport.close()
+
+        # 2. High-level create_subprocess_exec: close() unblocks both
+        #    proc.wait() and proc.stdin.wait_closed().
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc._transport.is_closing() is False
+        proc._transport.close()
+        assert proc._transport.is_closing() is True
+        rc = await asyncio.wait_for(proc.wait(), timeout=3.0)
+        assert rc < 0
+        await asyncio.wait_for(proc.stdin.wait_closed(), timeout=3.0)
+
+    talyn.run(main())
