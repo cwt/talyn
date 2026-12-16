@@ -29,6 +29,23 @@ const SockSendToData = struct {
     msg: std.posix.msghdr_const = undefined,
     iov: std.posix.iovec_const = undefined,
     addr: utils.Address,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "buf", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SockSendToData = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+        }
+        return 0;
+    }
 };
 
 fn cleanup_sendto(ptr: ?*anyopaque) void {
@@ -151,6 +168,7 @@ fn z_loop_sock_sendto(self: *LoopObject, args: []const ?PyObject, knames: ?PyObj
         .allocator = loop_data.allocator,
         .buf = data_buf,
         .addr = addr,
+        .python_payload = .{ .traverse = &SockSendToData.traverse },
     };
     // BUG-310: if io.queue fails the op was never queued, so its cleanup
     // callback never runs; release the owned Python references here.
@@ -180,7 +198,7 @@ fn z_loop_sock_sendto(self: *LoopObject, args: []const ?PyObject, knames: ?PyObj
             .callback = .{
                 .func = &sock_sendto_callback,
                 .cleanup = null, // BUG-356: the callback cleans up unconditionally (defer)
-                .data = .{ .user_data = sd },
+                .data = CallbackManager.CallbackData.init_python(sd, &sd.python_payload),
             },
         },
     });

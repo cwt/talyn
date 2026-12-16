@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 456 |
-| Open | 27 |
+| Fixed | 457 |
+| Open | 26 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -499,7 +499,7 @@ Sorted by bug number. See individual bug files for details.
 | [461](461.md) | Fatal exceptions from future done callbacks wrapped in `BaseExceptionGroup` | High | Fixed |
 | [462](462.md) | `release_dynamic_ring_buffer` leaves pending Python exception | High | Fixed |
 | [463](463.md) | PseudoSocket `getpeername`/`setsockopt` hit unreachable on closed fd | High | Fixed |
-| [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Open |
+| [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Fixed |
 | [465](465.md) | `z_create_socket_connection` leaks creation data on pre-errdefer errors | High | Fixed |
 | [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Fixed |
 | [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Fixed |

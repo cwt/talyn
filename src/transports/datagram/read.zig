@@ -23,6 +23,7 @@ pub fn queue_read(self: *DatagramTransport.DatagramTransportObject) !void {
         .msg = undefined,
         .iov = undefined,
         .addr = undefined,
+        .python_payload = .{ .traverse = &ReadData.traverse },
     };
 
     rd.iov = .{ .base = self.buffer_ptr.?, .len = self.buffer_len };
@@ -46,9 +47,7 @@ pub fn queue_read(self: *DatagramTransport.DatagramTransportObject) !void {
             .callback = .{
                 .func = &read_completed,
                 .cleanup = &cleanup_read,
-                .data = .{
-                    .user_data = rd,
-                },
+                .data = CallbackManager.CallbackData.init_python(rd, &rd.python_payload),
             },
             .flags = 0,
         },
@@ -62,6 +61,20 @@ const ReadData = struct {
     msg: std.posix.msghdr,
     iov: std.posix.iovec,
     addr: std.posix.sockaddr.storage,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "alloc", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *ReadData = @ptrCast(@alignCast(p));
+            return visit.?(@ptrCast(self.transport), arg);
+        }
+        return 0;
+    }
 };
 
 fn cleanup_read(ptr: ?*anyopaque) void {

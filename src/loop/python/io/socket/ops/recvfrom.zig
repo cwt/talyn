@@ -31,6 +31,23 @@ const SockRecvFromData = struct {
     // BUG-360: zero-filled — with namelen = 0 the kernel writes nothing
     // here at all (see sock_recvfrom_callback).
     addr: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage),
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "buf", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SockRecvFromData = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+        }
+        return 0;
+    }
 };
 
 fn cleanup_recvfrom(ptr: ?*anyopaque) void {
@@ -166,6 +183,7 @@ fn z_loop_sock_recvfrom(self: *LoopObject, args: []const ?PyObject, knames: ?PyO
         .loop = python_c.py_newref(self),
         .allocator = loop_data.allocator,
         .buf = buf,
+        .python_payload = .{ .traverse = &SockRecvFromData.traverse },
     };
     // BUG-310: if io.queue fails the op was never queued, so its cleanup
     // callback never runs; release the owned Python references here.
@@ -192,7 +210,7 @@ fn z_loop_sock_recvfrom(self: *LoopObject, args: []const ?PyObject, knames: ?PyO
             .callback = .{
                 .func = &sock_recvfrom_callback,
                 .cleanup = null, // BUG-356: the callback cleans up unconditionally (defer)
-                .data = .{ .user_data = rd },
+                .data = CallbackManager.CallbackData.init_python(rd, &rd.python_payload),
             },
         },
     });

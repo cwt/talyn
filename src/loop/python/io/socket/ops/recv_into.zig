@@ -81,6 +81,7 @@ fn z_loop_sock_recv_into(self: *LoopObject, args: []const ?PyObject, knames: ?Py
         .loop = python_c.py_newref(self),
         .allocator = loop_data.allocator,
         .pbuf = pbuf,
+        .python_payload = .{ .traverse = &SockRecvIntoDataWithBuf.traverse },
     };
     // BUG-310: if io.queue fails the op was never queued, so its cleanup
     // callback never runs; release the owned Python references (the buffer
@@ -97,7 +98,7 @@ fn z_loop_sock_recv_into(self: *LoopObject, args: []const ?PyObject, knames: ?Py
             .callback = .{
                 .func = &sock_recv_into_callback_with_buf,
                 .cleanup = null, // BUG-356: the callback cleans up unconditionally (defer)
-                .data = .{ .user_data = rd },
+                .data = CallbackManager.CallbackData.init_python(rd, &rd.python_payload),
             },
         },
     });
@@ -110,6 +111,27 @@ const SockRecvIntoDataWithBuf = struct {
     loop: *LoopObject,
     allocator: std.mem.Allocator,
     pbuf: python_c.Py_buffer,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "pbuf", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SockRecvIntoDataWithBuf = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+            if (self.pbuf.obj) |obj| {
+                ret = visit.?(@ptrCast(obj), arg);
+                if (ret != 0) return ret;
+            }
+        }
+        return 0;
+    }
 };
 
 fn cleanup_recv_into_with_buf(ptr: ?*anyopaque) void {

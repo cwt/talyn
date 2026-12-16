@@ -26,6 +26,23 @@ const SockConnectData = struct {
     loop: *LoopObject,
     allocator: std.mem.Allocator,
     addr: utils.Address,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SockConnectData = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+        }
+        return 0;
+    }
 };
 
 fn cleanup_connect(ptr: ?*anyopaque) void {
@@ -127,6 +144,7 @@ fn z_loop_sock_connect(self: *LoopObject, args: []const ?PyObject, knames: ?PyOb
         .loop = python_c.py_newref(self),
         .allocator = loop_data.allocator,
         .addr = addr,
+        .python_payload = .{ .traverse = &SockConnectData.traverse },
     };
     // BUG-310: if io.queue fails the op was never queued, so its cleanup
     // callback never runs; release the owned Python references here.
@@ -143,7 +161,7 @@ fn z_loop_sock_connect(self: *LoopObject, args: []const ?PyObject, knames: ?PyOb
             .callback = .{
                 .func = &sock_connect_callback,
                 .cleanup = null, // BUG-356: the callback cleans up unconditionally (defer)
-                .data = .{ .user_data = scd },
+                .data = CallbackManager.CallbackData.init_python(scd, &scd.python_payload),
             },
         },
     });

@@ -13,6 +13,20 @@ const SendToData = struct {
     address: utils.Address,
     msg: std.posix.msghdr_const,
     iov: std.posix.iovec_const,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "alloc", "buf", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SendToData = @ptrCast(@alignCast(p));
+            return visit.?(@ptrCast(self.transport), arg);
+        }
+        return 0;
+    }
 };
 
 fn cleanup_sendto(ptr: ?*anyopaque) void {
@@ -130,6 +144,7 @@ pub fn z_datagram_sendto(self: *DatagramTransport.DatagramTransportObject, args:
         .address = undefined, // Only used if unconnected
         .msg = undefined,
         .iov = undefined,
+        .python_payload = .{ .traverse = &SendToData.traverse },
     };
 
     sd.iov = .{ .base = data_buf.ptr, .len = data_buf.len };
@@ -172,9 +187,7 @@ pub fn z_datagram_sendto(self: *DatagramTransport.DatagramTransportObject, args:
             .callback = .{
                 .func = &sendto_completed,
                 .cleanup = &cleanup_sendto,
-                .data = .{
-                    .user_data = sd,
-                },
+                .data = CallbackManager.CallbackData.init_python(sd, &sd.python_payload),
             },
             .flags = 0,
         },

@@ -33,6 +33,25 @@ const UnixConnectData = struct {
     allocator: std.mem.Allocator,
     addr: std.posix.sockaddr.un,
     socket_fd: std.posix.fd_t = -1,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *UnixConnectData = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(self.protocol_factory, arg);
+            if (ret != 0) return ret;
+        }
+        return 0;
+    }
 };
 
 fn unix_connect_callback(data: *const CallbackManager.CallbackData) !void {
@@ -129,6 +148,7 @@ inline fn z_loop_create_unix_connection(self: *LoopObject, args: []?PyObject, kn
         .protocol_factory = python_c.py_newref(protocol_factory),
         .allocator = loop_data.allocator,
         .addr = addr.un,
+        .python_payload = .{ .traverse = &UnixConnectData.traverse },
     };
     errdefer {
         python_c.py_decref(@as(PyObject, @ptrCast(ucd.future)));
@@ -152,7 +172,7 @@ inline fn z_loop_create_unix_connection(self: *LoopObject, args: []?PyObject, kn
             .callback = .{
                 .func = &unix_connect_callback,
                 .cleanup = null,
-                .data = .{ .user_data = ucd },
+                .data = CallbackManager.CallbackData.init_python(ucd, &ucd.python_payload),
             },
         },
     });

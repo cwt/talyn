@@ -26,6 +26,23 @@ const SockSendAllData = struct {
     fd: std.posix.fd_t,
     data: []u8,
     offset: usize = 0,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "allocator", "data", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *SockSendAllData = @ptrCast(@alignCast(p));
+            var ret = visit.?(@ptrCast(self.future), arg);
+            if (ret != 0) return ret;
+            ret = visit.?(@ptrCast(self.loop), arg);
+            if (ret != 0) return ret;
+        }
+        return 0;
+    }
 };
 
 fn cleanup_sendall(ptr: ?*anyopaque) void {
@@ -85,7 +102,7 @@ fn sock_sendall_callback(data: *const CallbackManager.CallbackData) !void {
                 .callback = .{
                     .func = &sock_sendall_callback,
                     .cleanup = null, // BUG-356: the callback cleans up via defer
-                    .data = .{ .user_data = sd },
+                    .data = CallbackManager.CallbackData.init_python(sd, &sd.python_payload),
                 },
             },
         }) catch |err| {
@@ -170,6 +187,7 @@ fn z_loop_sock_sendall(self: *LoopObject, args: []const ?PyObject, knames: ?PyOb
         .allocator = loop_data.allocator,
         .fd = fd,
         .data = data_buf,
+        .python_payload = .{ .traverse = &SockSendAllData.traverse },
     };
     // BUG-310: if io.queue fails the op was never queued, so its cleanup
     // callback never runs; release the owned Python references here.
@@ -185,7 +203,7 @@ fn z_loop_sock_sendall(self: *LoopObject, args: []const ?PyObject, knames: ?PyOb
             .callback = .{
                 .func = &sock_sendall_callback,
                 .cleanup = null, // BUG-356: the callback cleans up unconditionally (defer)
-                .data = .{ .user_data = sd },
+                .data = CallbackManager.CallbackData.init_python(sd, &sd.python_payload),
             },
         },
     });

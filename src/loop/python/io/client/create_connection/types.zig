@@ -34,9 +34,10 @@ pub const SocketCreationData = struct {
     protocol_factory: ?PyObject = null,
     future: ?*FutureObject = null,
     loop: ?*LoopObject = null,
+    python_payload: CallbackManager.PythonPayload = .{},
 
     comptime {
-        python_c.verify_gc_coverage(@This(), &.{});
+        python_c.verify_gc_coverage(@This(), &.{"python_payload"});
     }
 
     pub fn deinit(self: *SocketCreationData) void {
@@ -52,7 +53,7 @@ pub const SocketCreationData = struct {
             self.loop = null;
         }
 
-        python_c.deinitialize_object_fields(self, &.{});
+        python_c.deinitialize_object_fields(self, &.{"python_payload"});
         allocator.destroy(self);
     }
 
@@ -229,19 +230,7 @@ pub const MultiConnectState = struct {
                 if (vret != 0) return vret;
             }
 
-            const creation_data = self.connection_data.creation_data;
-            if (creation_data.future) |f| {
-                const vret = visit.?(@ptrCast(f), arg);
-                if (vret != 0) return vret;
-            }
-            if (creation_data.loop) |l| {
-                const vret = visit.?(@ptrCast(l), arg);
-                if (vret != 0) return vret;
-            }
-            if (creation_data.protocol_factory) |pf| {
-                const vret = visit.?(@ptrCast(pf), arg);
-                if (vret != 0) return vret;
-            }
+            return SocketConnectionData.traverse(self.connection_data, visit_ptr, arg);
         }
 
         return 0;
@@ -263,7 +252,15 @@ pub const SocketData = struct {
     pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
         if (ptr) |p| {
             const self: *SocketData = @ptrCast(@alignCast(p));
-            return MultiConnectState.traverse_raw(self.multi_state, visit_ptr, arg);
+            const mcs = self.multi_state;
+            // BUG-464/BUG-457: Visit shared MultiConnectState at most once per
+            // GC pass. While the happy-eyeballs timer is armed, the timer
+            // callback visits mcs; otherwise only the first pending SocketData
+            // in mcs.task_ids visits mcs so multiple concurrent connects never
+            // over-visit Loop/Future/SocketCreationData references.
+            if (mcs.timer_scheduled) return 0;
+            if (mcs.task_ids.items.len == 0 or mcs.task_ids.items[0] != self.task_id) return 0;
+            return MultiConnectState.traverse_raw(mcs, visit_ptr, arg);
         }
         return 0;
     }

@@ -29,12 +29,26 @@ const ServerCreationData = struct {
     protocol_factory: ?PyObject = null,
     future: ?*FutureObject = null,
     loop: ?*LoopObject = null,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{"python_payload"});
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *ServerCreationData = @ptrCast(@alignCast(p));
+            return python_c.py_visit(self, visit, arg);
+        }
+        return 0;
+    }
 
     pub fn deinit(self: *ServerCreationData) void {
         const loop_data = utils.get_data_ptr(Loop, self.loop.?);
         const allocator = loop_data.allocator;
 
-        python_c.deinitialize_object_fields(self, &.{});
+        python_c.deinitialize_object_fields(self, &.{"python_payload"});
         allocator.destroy(self);
     }
 };
@@ -44,6 +58,19 @@ const ServerSocketData = struct {
     address_list: ?[]utils.Address = null,
     socket_fd: std.posix.fd_t = -1,
     dns_timeout: ?Resolv.DnsTimeout = null,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "creation_data", "address_list", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        if (ptr) |p| {
+            const self: *ServerSocketData = @ptrCast(@alignCast(p));
+            return ServerCreationData.traverse(self.creation_data, visit_ptr, arg);
+        }
+        return 0;
+    }
 
     pub fn deinit(self: *ServerSocketData) void {
         const loop_data = utils.get_data_ptr(Loop, self.creation_data.loop.?);
@@ -92,7 +119,7 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
     }
 
     var creation_data = ServerCreationData{};
-    errdefer python_c.deinitialize_object_fields(&creation_data, &.{});
+    errdefer python_c.deinitialize_object_fields(&creation_data, &.{"python_payload"});
 
     // Parse kwargs first to check for sock
     try python_c.parse_vector_call_kwargs(
@@ -124,6 +151,7 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
 
     const creation_data_ptr = try allocator.create(ServerCreationData);
     creation_data_ptr.* = creation_data;
+    creation_data_ptr.python_payload = .{ .traverse = &ServerCreationData.traverse };
     errdefer creation_data_ptr.deinit();
 
     // BUG-327: the stack struct's errdefer (deinitialize_object_fields) and
@@ -222,6 +250,7 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
             .creation_data = creation_data_ptr,
             .address_list = try allocator.dupe(utils.Address, &.{addr}),
             .socket_fd = @intCast(fd),
+            .python_payload = .{ .traverse = &ServerSocketData.traverse },
         };
         errdefer allocator.free(server_data.address_list.?);
 
@@ -240,22 +269,18 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
         const callback = CallbackManager.Callback{
             .func = &create_server_socket,
             .cleanup = null,
-            .data = .{
-                .user_data = server_data,
-            },
+            .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
         };
         try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
-        python_c.deinitialize_object_fields(creation_data_ptr, &.{ "future", "protocol_factory", "loop" });
+        python_c.deinitialize_object_fields(creation_data_ptr, &.{ "future", "protocol_factory", "loop", "python_payload" });
         return fut;
     }
 
     const callback = CallbackManager.Callback{
         .func = &try_resolve_server_host,
         .cleanup = null,
-        .data = .{
-            .user_data = creation_data_ptr,
-        },
+        .data = CallbackManager.CallbackData.init_python(creation_data_ptr, &creation_data_ptr.python_payload),
     };
     try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
@@ -277,6 +302,7 @@ fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
         .creation_data = creation_data,
         .address_list = null,
         .socket_fd = -1,
+        .python_payload = .{ .traverse = &ServerSocketData.traverse },
     };
 
     if (hostname.len == 0) {
@@ -290,9 +316,7 @@ fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
         const callback = CallbackManager.Callback{
             .func = &create_server_socket,
             .cleanup = null,
-            .data = .{
-                .user_data = server_data,
-            },
+            .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
         };
         try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
         return;
@@ -301,9 +325,7 @@ fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
     const resolver_callback = CallbackManager.Callback{
         .func = &server_host_resolved_callback,
         .cleanup = null,
-        .data = .{
-            .user_data = server_data,
-        },
+        .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
     };
     const dns_timeout_val = if (creation_data.py_dns_timeout) |py_dns_timeout|
         try Resolv.parse_dns_timeout(py_dns_timeout)
@@ -318,9 +340,7 @@ fn z_try_resolve_server_host(creation_data: *ServerCreationData) !void {
     const callback = CallbackManager.Callback{
         .func = &create_server_socket,
         .cleanup = null,
-        .data = .{
-            .user_data = server_data,
-        },
+        .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
     };
     try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 }
@@ -375,9 +395,7 @@ fn z_server_host_resolved_callback(server_data: *ServerSocketData) !void {
     const callback = CallbackManager.Callback{
         .func = &create_server_socket,
         .cleanup = null,
-        .data = .{
-            .user_data = server_data,
-        },
+        .data = CallbackManager.CallbackData.init_python(server_data, &server_data.python_payload),
     };
     try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 }

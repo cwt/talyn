@@ -355,3 +355,227 @@ def test_bug462_loop_close_clears_pending_exception_from_ring_release() -> None:
     loop.close()
     assert task.done()
     assert isinstance(task.exception(), RuntimeError)
+
+
+def test_bug464_socket_ops_gc_traverse_and_cycle_collection() -> None:
+    """BUG-464: All 7 socket-op callback state structs expose their owned
+    references (including Py_buffer.obj in sock_recv_into) via tp_traverse
+    and allow cyclic GC to collect unreachable loop/future cycles."""
+    import weakref
+
+    loop = Loop()
+    s1, s2 = socket.socketpair()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    udp1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for sock in (s1, s2, srv, cli, udp1, udp2):
+            sock.setblocking(False)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv_addr = srv.getsockname()
+        udp1.bind(("127.0.0.1", 0))
+        udp2.bind(("127.0.0.1", 0))
+        udp2_addr = udp2.getsockname()
+
+        recv_buf = bytearray(32)
+        f_accept = loop.sock_accept(srv)
+        f_connect = loop.sock_connect(cli, srv_addr)
+        f_recv = loop.sock_recv(s1, 32)
+        f_recv_into = loop.sock_recv_into(s2, recv_buf)
+        f_recvfrom = loop.sock_recvfrom(udp1, 64)
+        f_sendall = loop.sock_sendall(s1, b"hello")
+        f_sendto = loop.sock_sendto(udp1, b"ping", udp2_addr)
+
+        referents = gc.get_referents(loop)
+        for fut in (
+            f_accept,
+            f_connect,
+            f_recv,
+            f_recv_into,
+            f_recvfrom,
+            f_sendall,
+            f_sendto,
+        ):
+            assert fut in referents
+        # SockRecvIntoDataWithBuf must also traverse its owned Py_buffer.obj.
+        assert recv_buf in referents
+
+        del referents
+        loop.close()
+    finally:
+        for sock in (s1, s2, srv, cli, udp1, udp2):
+            sock.close()
+
+    # Verify an unreachable Loop + pending socket-op Future cycle is actually
+    # reclaimed by cyclic GC without calling loop.close().
+    pair_a, pair_b = socket.socketpair()
+    try:
+        pair_a.setblocking(False)
+        pair_b.setblocking(False)
+        cycle_loop = Loop()
+        buf = bytearray(16)
+        fut_recv = cycle_loop.sock_recv(pair_a, 16)
+        fut_into = cycle_loop.sock_recv_into(pair_b, buf)
+        # Attach a done callback closing over the loop to strengthen the cycle.
+        def on_done(_f):
+            return cycle_loop
+
+        fut_recv.add_done_callback(on_done)
+        fut_into.add_done_callback(on_done)
+
+        loop_ref = weakref.ref(cycle_loop)
+        cb_ref = weakref.ref(on_done)
+        del cycle_loop, fut_recv, fut_into, on_done, buf
+        gc.collect()
+        assert loop_ref() is None
+        assert cb_ref() is None
+    finally:
+        pair_a.close()
+        pair_b.close()
+
+
+def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_path) -> None:
+    """BUG-464: DatagramCreationData, UnixConnectData, ServerCreationData,
+    ServerSocketData, SocketCreationData, MultiConnectState, and DatagramTransport
+    ReadData/SendToData all participate in GC traversal and cycle collection."""
+    import weakref
+    from talyn import talyn_zig
+
+    class DummyDatagramProtocol(asyncio.DatagramProtocol):
+        def __init__(self) -> None:
+            self.transport = None
+
+        def connection_made(self, transport) -> None:
+            self.transport = transport
+
+    class DummyStreamProtocol(asyncio.Protocol):
+        def __init__(self) -> None:
+            self.transport = None
+
+        def connection_made(self, transport) -> None:
+            self.transport = transport
+
+    def make_dgram_proto():
+        return DummyDatagramProtocol()
+
+    def make_stream_proto():
+        return DummyStreamProtocol()
+
+    # 1. DatagramCreationData + ServerCreationData + ServerSocketData +
+    #    UnixConnectData + SocketCreationData (primary callback) referents.
+    unix_path = str(tmp_path / "bug464.sock")
+    unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        unix_srv.bind(unix_path)
+        unix_srv.listen(4)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(4)
+        tcp_srv.setblocking(False)
+        tcp_port = tcp_srv.getsockname()[1]
+
+        loop = Loop()
+        marker_hostname = "bug464.example.invalid"
+
+        f_dgram = talyn_zig.Loop.create_datagram_endpoint(
+            loop, make_dgram_proto, local_addr=("127.0.0.1", 0)
+        )
+        f_unix = talyn_zig.Loop.create_unix_connection(loop, make_stream_proto, unix_path)
+        f_srv_host = talyn_zig.Loop.create_server(loop, make_stream_proto, "127.0.0.1", 0)
+        f_srv_sock = talyn_zig.Loop.create_server(loop, make_stream_proto, sock=tcp_srv)
+        f_conn = talyn_zig.Loop.create_connection(
+            loop,
+            make_stream_proto,
+            "127.0.0.1",
+            tcp_port,
+            server_hostname=marker_hostname,
+        )
+
+        referents = gc.get_referents(loop)
+        for fut in (f_dgram, f_unix, f_srv_host, f_srv_sock, f_conn):
+            assert fut in referents
+        assert make_dgram_proto in referents
+        assert make_stream_proto in referents
+        assert marker_hostname in referents
+
+        del referents
+        loop.close()
+    finally:
+        unix_srv.close()
+        tcp_srv.close()
+
+    # 2. MultiConnectState.traverse_raw visits full SocketCreationData kwargs
+    #    (not just future/loop/protocol_factory) while connects are in flight,
+    #    and does not over-visit when multiple addresses + happy eyeballs run.
+    blackhole_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        blackhole_srv.bind(("127.0.0.1", 0))
+        blackhole_srv.listen(4)
+        port = blackhole_srv.getsockname()[1]
+
+        loop = Loop()
+        marker_sni = "bug464-mcs-sni.invalid"
+        marker_timeout = object()
+        seen_in_mcs = False
+
+        async def check_mcs():
+            nonlocal seen_in_mcs
+            fut = talyn_zig.Loop.create_connection(
+                loop,
+                make_stream_proto,
+                "localhost",
+                port,
+                server_hostname=marker_sni,
+                ssl_handshake_timeout=marker_timeout,
+                happy_eyeballs_delay=0.2,
+                all_errors=True,
+            )
+            # Step once so try_resolv_host -> host_resolved -> create_socket_connection
+            # runs; verify traversal at every step without crashing or over-visiting.
+            for _ in range(5):
+                refs = gc.get_referents(loop)
+                if marker_sni in refs and marker_timeout in refs:
+                    seen_in_mcs = True
+                gc.collect()
+                if fut.done():
+                    break
+                await asyncio.sleep(0)
+            tr, _proto = await fut
+            tr.close()
+
+        loop.run_until_complete(check_mcs())
+        loop.close()
+        assert seen_in_mcs
+    finally:
+        blackhole_srv.close()
+
+    # 3. DatagramTransport ReadData & SendToData expose transport via tp_traverse
+    #    and allow unreachable Loop <-> DatagramTransport cycles to be collected.
+    peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        peer.bind(("127.0.0.1", 0))
+        peer_addr = peer.getsockname()
+
+        dgram_loop = Loop()
+        dgram_loop.set_debug(False)
+        tr, proto = dgram_loop.run_until_complete(
+            dgram_loop.create_datagram_endpoint(
+                make_dgram_proto, local_addr=("127.0.0.1", 0)
+            )
+        )
+        # Active ReadData must expose transport in loop's GC referents.
+        assert tr in gc.get_referents(dgram_loop)
+        # Queue a SendToData too; both ReadData and SendToData visit transport.
+        tr.sendto(b"bug464", peer_addr)
+        assert gc.get_referents(dgram_loop).count(tr) >= 2
+
+        loop_ref = weakref.ref(dgram_loop)
+        proto_ref = weakref.ref(proto)
+        del dgram_loop, tr, proto
+        gc.collect()
+        assert loop_ref() is None
+        assert proto_ref() is None
+    finally:
+        peer.close()

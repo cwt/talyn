@@ -24,6 +24,20 @@ const DatagramCreationData = struct {
 
     local_addresses: ?[]utils.Address = null,
     remote_addresses: ?[]utils.Address = null,
+    python_payload: CallbackManager.PythonPayload = .{},
+
+    comptime {
+        python_c.verify_gc_coverage(@This(), &.{ "local_addresses", "remote_addresses", "python_payload" });
+    }
+
+    pub fn traverse(ptr: ?*anyopaque, visit_ptr: ?*anyopaque, arg: ?*anyopaque) c_int {
+        const visit: python_c.visitproc = @ptrCast(@alignCast(visit_ptr));
+        if (ptr) |p| {
+            const self: *DatagramCreationData = @ptrCast(@alignCast(p));
+            return python_c.py_visit(self, visit, arg);
+        }
+        return 0;
+    }
 
     pub fn deinit(self: *DatagramCreationData) void {
         const loop_data = utils.get_data_ptr(Loop, self.loop);
@@ -149,6 +163,7 @@ inline fn z_loop_create_datagram_endpoint(self: *LoopObject, args: []?PyObject, 
         .py_allow_broadcast = py_allow_broadcast,
         .py_sock = py_sock,
         .dns_timeout = dns_timeout,
+        .python_payload = .{ .traverse = &DatagramCreationData.traverse },
     };
     py_local_addr = null;
     py_remote_addr = null;
@@ -161,7 +176,7 @@ inline fn z_loop_create_datagram_endpoint(self: *LoopObject, args: []?PyObject, 
     const callback = CallbackManager.Callback{
         .func = &resolve_local_addr,
         .cleanup = null,
-        .data = .{ .user_data = dcd },
+        .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
     };
     try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
@@ -201,7 +216,7 @@ fn resolve_local_addr(data: *const CallbackManager.CallbackData) !void {
         const callback = CallbackManager.Callback{
             .func = &resolve_remote_addr,
             .cleanup = null,
-            .data = .{ .user_data = dcd },
+            .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
         };
         Loop.Scheduling.Soon.dispatch(loop_data, &callback) catch |err| return fail_endpoint(err, dcd);
         return;
@@ -212,7 +227,7 @@ fn resolve_local_addr(data: *const CallbackManager.CallbackData) !void {
         const resolver_callback = CallbackManager.Callback{
             .func = &local_addr_resolved_callback,
             .cleanup = null,
-            .data = .{ .user_data = dcd },
+            .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
         };
         // Note: a null return WITH a registered resolver callback means
         // the query was queued asynchronously — the callback chain
@@ -226,7 +241,7 @@ fn resolve_local_addr(data: *const CallbackManager.CallbackData) !void {
     const callback = CallbackManager.Callback{
         .func = &resolve_remote_addr,
         .cleanup = null,
-        .data = .{ .user_data = dcd },
+        .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
     };
     Loop.Scheduling.Soon.dispatch(loop_data, &callback) catch |err| return fail_endpoint(err, dcd);
 }
@@ -248,7 +263,7 @@ fn local_addr_resolved_callback(data: *const CallbackManager.CallbackData) !void
     const callback = CallbackManager.Callback{
         .func = &resolve_remote_addr,
         .cleanup = null,
-        .data = .{ .user_data = dcd },
+        .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
     };
     Loop.Scheduling.Soon.dispatch(loop_data, &callback) catch |err| return fail_endpoint(err, dcd);
 }
@@ -266,7 +281,7 @@ fn resolve_remote_addr(data: *const CallbackManager.CallbackData) !void {
         const resolver_callback = CallbackManager.Callback{
             .func = &remote_addr_resolved_callback,
             .cleanup = null,
-            .data = .{ .user_data = dcd },
+            .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
         };
         const addresses = (loop_data.dns.lookup(addr_info.host, &resolver_callback, dcd.dns_timeout) catch |err| return fail_endpoint(err, dcd)) orelse return;
         dcd.remote_addresses = loop_data.allocator.dupe(utils.Address, addresses) catch |err| return fail_endpoint(err, dcd);
@@ -276,7 +291,7 @@ fn resolve_remote_addr(data: *const CallbackManager.CallbackData) !void {
     const callback = CallbackManager.Callback{
         .func = &create_endpoint,
         .cleanup = null,
-        .data = .{ .user_data = dcd },
+        .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
     };
     Loop.Scheduling.Soon.dispatch(loop_data, &callback) catch |err| return fail_endpoint(err, dcd);
 }
@@ -298,7 +313,7 @@ fn remote_addr_resolved_callback(data: *const CallbackManager.CallbackData) !voi
     const callback = CallbackManager.Callback{
         .func = &create_endpoint,
         .cleanup = null,
-        .data = .{ .user_data = dcd },
+        .data = CallbackManager.CallbackData.init_python(dcd, &dcd.python_payload),
     };
     Loop.Scheduling.Soon.dispatch(loop_data, &callback) catch |err| return fail_endpoint(err, dcd);
 }

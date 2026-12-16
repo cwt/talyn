@@ -50,7 +50,7 @@ inline fn z_loop_create_connection(self: *LoopObject, args: []?PyObject, knames:
     defer {
         python_c.py_xdecref(py_sock);
     }
-    errdefer python_c.deinitialize_object_fields(&creation_data, &.{});
+    errdefer python_c.deinitialize_object_fields(&creation_data, &.{"python_payload"});
 
     var dns_timeout: ?Resolv.DnsTimeout = null;
     if (creation_data.py_dns_timeout) |py_dns_timeout| {
@@ -151,7 +151,7 @@ inline fn z_loop_create_connection(self: *LoopObject, args: []?PyObject, knames:
         };
         try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
-        python_c.deinitialize_object_fields(&creation_data, &.{ "future", "protocol_factory" });
+        python_c.deinitialize_object_fields(&creation_data, &.{ "future", "protocol_factory", "python_payload" });
         return fut;
     }
 
@@ -161,14 +161,15 @@ inline fn z_loop_create_connection(self: *LoopObject, args: []?PyObject, knames:
 
     const creation_data_ptr = try allocator.create(SocketCreationData);
     creation_data_ptr.* = creation_data;
+    creation_data_ptr.python_payload = .{
+        .traverse = &SocketCreationData.traverse,
+    };
     errdefer allocator.destroy(creation_data_ptr);
 
     const callback = CallbackManager.Callback{
         .func = &resolve_mod.try_resolv_host,
         .cleanup = null,
-        .data = .{
-            .user_data = creation_data_ptr,
-        },
+        .data = CallbackManager.CallbackData.init_python(creation_data_ptr, &creation_data_ptr.python_payload),
     };
     try Loop.Scheduling.Soon.dispatch(loop_data, &callback);
 
