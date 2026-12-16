@@ -835,3 +835,125 @@ def test_bug361_connect_port_bounds():
             await loop.create_connection(connect_probe_factory, "127.0.0.1", -1)
 
     talyn.run(main())
+
+
+def test_bug479_create_connection_family_proto_local_addr_and_flags() -> None:
+    """BUG-479: create_connection must actually apply family, proto,
+    local_addr, and flags (for both plaintext and SSL paths)."""
+    host, port, stop = _start_echo_server()
+    try:
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+
+            # 1. local_addr binds to the requested local IP/port.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", 0))
+            local_port = probe.getsockname()[1]
+            probe.close()
+
+            tr, proto = await loop.create_connection(
+                EchoProtocol,
+                host,
+                port,
+                local_addr=("127.0.0.1", local_port),
+            )
+            try:
+                sockname = tr.get_extra_info("sockname")
+                assert sockname == ("127.0.0.1", local_port)
+            finally:
+                tr.close()
+                await proto.disconnected
+
+            # 2. local_addr bound to an in-use port must fail with OSError.
+            busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                busy.bind(("127.0.0.1", 0))
+                busy.listen(1)
+                busy_port = busy.getsockname()[1]
+                with pytest.raises(OSError):
+                    await loop.create_connection(
+                        EchoProtocol,
+                        host,
+                        port,
+                        local_addr=("127.0.0.1", busy_port),
+                    )
+            finally:
+                busy.close()
+
+            # 3. family filters resolved addresses: AF_INET6 on IPv4-only
+            #    "127.0.0.1" must fail with OSError instead of connecting IPv4.
+            with pytest.raises(OSError):
+                await loop.create_connection(
+                    EchoProtocol, "127.0.0.1", port, family=socket.AF_INET6
+                )
+
+            # family=AF_INET on "localhost" connects over IPv4.
+            tr_v4, proto_v4 = await loop.create_connection(
+                EchoProtocol, "localhost", port, family=socket.AF_INET
+            )
+            try:
+                assert len(tr_v4.get_extra_info("sockname")) == 2
+            finally:
+                tr_v4.close()
+                await proto_v4.disconnected
+
+            # 4. proto is passed to socket(): an invalid protocol number must
+            #    fail with OSError, while IPPROTO_TCP succeeds.
+            with pytest.raises(OSError):
+                await loop.create_connection(
+                    EchoProtocol, host, port, proto=255
+                )
+
+            tr_tcp, proto_tcp = await loop.create_connection(
+                EchoProtocol, host, port, proto=socket.IPPROTO_TCP
+            )
+            try:
+                assert tr_tcp.get_extra_info("peername")[1] == port
+            finally:
+                tr_tcp.close()
+                await proto_tcp.disconnected
+
+            # 5. flags: supported flags (AI_ADDRCONFIG, AI_NUMERICHOST with IP)
+            #    work; AI_NUMERICHOST with hostname or unknown flags raise ValueError.
+            tr_fl, proto_fl = await loop.create_connection(
+                EchoProtocol,
+                "127.0.0.1",
+                port,
+                flags=socket.AI_ADDRCONFIG | socket.AI_NUMERICHOST,
+            )
+            try:
+                assert tr_fl.get_extra_info("peername")[1] == port
+            finally:
+                tr_fl.close()
+                await proto_fl.disconnected
+
+            with pytest.raises(ValueError):
+                await loop.create_connection(
+                    EchoProtocol,
+                    "localhost",
+                    port,
+                    flags=socket.AI_NUMERICHOST,
+                )
+
+            with pytest.raises(ValueError):
+                await loop.create_connection(
+                    EchoProtocol, host, port, flags=1 << 20
+                )
+
+            # 6. local_addr + sock together raises ValueError.
+            s1, s2 = socket.socketpair()
+            try:
+                s1.setblocking(False)
+                with pytest.raises(ValueError):
+                    await loop.create_connection(
+                        EchoProtocol,
+                        sock=s1,
+                        local_addr=("127.0.0.1", 0),
+                    )
+            finally:
+                s1.close()
+                s2.close()
+
+        talyn.run(main())
+    finally:
+        stop.set()

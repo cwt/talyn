@@ -21,6 +21,7 @@ pub const SocketCreationData = struct {
     py_ssl: ?PyObject = null,
     py_family: ?PyObject = null,
     py_proto: ?PyObject = null,
+    py_flags: ?PyObject = null,
     py_local_addr: ?PyObject = null,
     py_server_hostname: ?PyObject = null,
     py_ssl_handshake_timeout: ?PyObject = null,
@@ -174,6 +175,7 @@ pub const MultiConnectState = struct {
     failed_count: usize,
     task_ids: std.ArrayList(usize),
     all_errors: bool,
+    socket_proto: u32 = std.os.linux.IPPROTO.TCP,
     exceptions: ?PyObject = null,
     python_payload: CallbackManager.PythonPayload = .{},
 

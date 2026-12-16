@@ -22,13 +22,125 @@ const interleave_address_list = interleave_mod.interleave_address_list;
 const SocketData = types.SocketData;
 const z_create_transport_and_set_future_result = transport_mod.z_create_transport_and_set_future_result;
 
+fn raise_os_error(errno_val: std.posix.E, msg: [:0]const u8) error{PythonError} {
+    const exc = python_c.PyObject_CallFunction(
+        python_c.PyExc_OSError,
+        "is\x00",
+        @as(c_int, @intCast(@intFromEnum(errno_val))),
+        msg.ptr,
+    ) orelse return error.PythonError;
+    python_c.PyErr_SetRaisedException(exc);
+    return error.PythonError;
+}
+
+fn resolve_local_addresses(
+    allocator: std.mem.Allocator,
+    py_local_addr: PyObject,
+    requested_family: i32,
+    ipv6_supported: bool,
+) ![]utils.Address {
+    if (python_c.PyTuple_Check(py_local_addr) <= 0) {
+        python_c.raise_python_type_error("local_addr must be a (host, port) tuple\x00");
+        return error.PythonError;
+    }
+    const tuple_len = python_c.PyTuple_Size(py_local_addr);
+    if (tuple_len != 2 and tuple_len != 4) {
+        python_c.raise_python_value_error("local_addr must be a 2-tuple or 4-tuple\x00");
+        return error.PythonError;
+    }
+    const py_lhost = python_c.PyTuple_GetItem(py_local_addr, 0) orelse return error.PythonError;
+    const py_lport = python_c.PyTuple_GetItem(py_local_addr, 1) orelse return error.PythonError;
+
+    const port: u16 = blk: {
+        if (python_c.is_none(py_lport)) break :blk 0;
+        const port_val = python_c.PyLong_AsInt(py_lport);
+        if (port_val == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
+        if (port_val < 0 or port_val > 65535) {
+            python_c.raise_python_value_error("port must be 0-65535\x00");
+            return error.PythonError;
+        }
+        break :blk @intCast(port_val);
+    };
+
+    var list: std.ArrayList(utils.Address) = .empty;
+    errdefer list.deinit(allocator);
+
+    const is_wildcard = blk: {
+        if (python_c.is_none(py_lhost)) break :blk true;
+        if (!python_c.unicode_check(py_lhost)) {
+            python_c.raise_python_type_error("local_addr host must be a string or None\x00");
+            return error.PythonError;
+        }
+        var lhost_len: python_c.Py_ssize_t = 0;
+        const lhost_ptr = python_c.PyUnicode_AsUTF8AndSize(py_lhost, &lhost_len) orelse return error.PythonError;
+        const lhost = lhost_ptr[0..@intCast(lhost_len)];
+        if (lhost.len == 0) break :blk true;
+        if (std.ascii.eqlIgnoreCase(lhost, "localhost")) {
+            if (requested_family == 0 or requested_family == std.posix.AF.INET) {
+                try list.append(allocator, utils.Address.initIp4(.{ 127, 0, 0, 1 }, port));
+            }
+            if (requested_family == std.posix.AF.INET6 or (requested_family == 0 and ipv6_supported)) {
+                try list.append(allocator, utils.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, port, 0, 0));
+            }
+            return list.toOwnedSlice(allocator);
+        }
+        break :blk false;
+    };
+
+    if (is_wildcard) {
+        if (requested_family == 0 or requested_family == std.posix.AF.INET) {
+            try list.append(allocator, utils.Address.initIp4(.{ 0, 0, 0, 0 }, port));
+        }
+        if (requested_family == std.posix.AF.INET6 or (requested_family == 0 and ipv6_supported)) {
+            try list.append(allocator, utils.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, port, 0, 0));
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    const fam_hint: ?i32 = if (requested_family != 0) requested_family else null;
+    const addr = utils.Address.fromPyAddr(py_local_addr, fam_hint) catch |err| switch (err) {
+        error.PythonError => return error.PythonError,
+        else => return raise_os_error(.ADDRNOTAVAIL, "Invalid local_addr\x00"),
+    };
+    if (requested_family != 0 and addr.any.family != requested_family) {
+        return raise_os_error(.AFNOSUPPORT, "local_addr family does not match requested family\x00");
+    }
+    try list.append(allocator, addr);
+    return list.toOwnedSlice(allocator);
+}
+
 fn create_socket_and_submit_connect_req(address: *const utils.Address, data: *SocketData, loop: *Loop) !usize {
     const flags = std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
-    const socket_ret = std.os.linux.socket(address.any.family, flags, std.os.linux.IPPROTO.TCP);
+    const mcs = data.multi_state;
+    const socket_ret = std.os.linux.socket(address.any.family, flags, mcs.socket_proto);
     const socket_err = utils.getSyscallErrno(socket_ret);
-    if (socket_err != .SUCCESS) return utils.socketSyscallError(socket_err);
+    if (socket_err != .SUCCESS) {
+        if (socket_err == .PROTONOSUPPORT or socket_err == .AFNOSUPPORT or socket_err == .PROTOTYPE or socket_err == .ACCES) {
+            return raise_os_error(socket_err, "Socket creation failed\x00");
+        }
+        return utils.socketSyscallError(socket_err);
+    }
     const socket_fd: std.posix.fd_t = @intCast(socket_ret);
     errdefer _ = std.os.linux.close(socket_fd);
+
+    // BUG-479: Bind socket to matching local_addr candidate when specified.
+    if (mcs.connection_data.local_addr_list) |local_addrs| {
+        var bound = false;
+        var last_bind_err: std.posix.E = .ADDRNOTAVAIL;
+        for (local_addrs) |*laddr| {
+            if (laddr.any.family != address.any.family) continue;
+            const bind_ret = std.os.linux.bind(socket_fd, @ptrCast(&laddr.any), laddr.getOsSockLen());
+            const bind_err = utils.getSyscallErrno(bind_ret);
+            if (bind_err == .SUCCESS) {
+                bound = true;
+                break;
+            }
+            last_bind_err = bind_err;
+        }
+        if (!bound) {
+            return raise_os_error(last_bind_err, "Cannot bind local_addr\x00");
+        }
+    }
 
     data.socket_fd = socket_fd;
     errdefer data.socket_fd = -1;
@@ -145,10 +257,85 @@ fn z_create_socket_connection(data: *SocketConnectionData) !void {
     }
 
     const creation_data = data.creation_data;
-    const address_list = data.address_list orelse {
+    const raw_address_list = data.address_list orelse {
         python_c.raise_python_runtime_error("No addresses to connect to");
         return error.PythonError;
     };
+
+    const loop = creation_data.loop.?;
+    const loop_data = utils.get_data_ptr(Loop, loop);
+    const allocator = loop_data.allocator;
+
+    // BUG-479: Parse and apply family, proto, and local_addr options.
+    const requested_family: i32 = blk: {
+        const py_fam = creation_data.py_family orelse break :blk 0;
+        if (python_c.is_none(py_fam)) break :blk 0;
+        const val = python_c.PyLong_AsLong(py_fam);
+        if (val == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
+        const fam = try utils.checkedNarrow(i32, val, "invalid address family\x00");
+        if (fam != 0 and fam != std.posix.AF.INET and fam != std.posix.AF.INET6) {
+            return raise_os_error(.AFNOSUPPORT, "Address family not supported\x00");
+        }
+        break :blk fam;
+    };
+
+    const socket_proto: u32 = blk: {
+        const py_p = creation_data.py_proto orelse break :blk std.os.linux.IPPROTO.TCP;
+        if (python_c.is_none(py_p)) break :blk std.os.linux.IPPROTO.TCP;
+        const val = python_c.PyLong_AsLong(py_p);
+        if (val == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
+        if (val < 0) {
+            python_c.raise_python_value_error("invalid protocol\x00");
+            return error.PythonError;
+        }
+        if (val == 0) break :blk std.os.linux.IPPROTO.TCP;
+        break :blk try utils.checkedNarrow(u32, val, "invalid protocol\x00");
+    };
+
+    if (creation_data.py_local_addr) |py_la| {
+        if (!python_c.is_none(py_la)) {
+            const local_addrs = try resolve_local_addresses(
+                allocator,
+                py_la,
+                requested_family,
+                loop_data.dns.ipv6_supported,
+            );
+            if (local_addrs.len == 0) {
+                allocator.free(local_addrs);
+                return raise_os_error(.ADDRNOTAVAIL, "No matching local_addr candidates\x00");
+            }
+            if (data.local_addr_list) |old_la| allocator.free(old_la);
+            data.local_addr_list = local_addrs;
+        }
+    }
+
+    // Filter target addresses by requested_family and (if present) local_addr families.
+    var address_list = raw_address_list;
+    if (requested_family != 0 or data.local_addr_list != null) {
+        var filtered: std.ArrayList(utils.Address) = .empty;
+        errdefer filtered.deinit(allocator);
+        for (raw_address_list) |addr| {
+            if (requested_family != 0 and addr.any.family != requested_family) continue;
+            if (data.local_addr_list) |local_addrs| {
+                var family_match = false;
+                for (local_addrs) |laddr| {
+                    if (laddr.any.family == addr.any.family) {
+                        family_match = true;
+                        break;
+                    }
+                }
+                if (!family_match) continue;
+            }
+            try filtered.append(allocator, addr);
+        }
+        const filtered_slice = try filtered.toOwnedSlice(allocator);
+        allocator.free(raw_address_list);
+        data.address_list = filtered_slice;
+        address_list = filtered_slice;
+        if (address_list.len == 0) {
+            return raise_os_error(.AFNOSUPPORT, "No matching addresses for requested family or local_addr\x00");
+        }
+    }
 
     const interleave: usize = blk: {
         const py_interleave = creation_data.py_interleave orelse break :blk 0;
@@ -160,10 +347,6 @@ fn z_create_socket_connection(data: *SocketConnectionData) !void {
         }
         break :blk @intCast(value);
     };
-
-    const loop = creation_data.loop.?;
-    const loop_data = utils.get_data_ptr(Loop, loop);
-    const allocator = loop_data.allocator;
 
     if (interleave > 0) {
         try interleave_address_list(allocator, address_list, interleave);
@@ -177,6 +360,7 @@ fn z_create_socket_connection(data: *SocketConnectionData) !void {
     };
 
     const mcs = try MultiConnectState.init(allocator, data, all_errors);
+    mcs.socket_proto = socket_proto;
     errdefer {
         if (mcs.pending == 0) {
             mcs.deinit();
