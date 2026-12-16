@@ -396,6 +396,62 @@ fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) voi
     dispatch_subprocess_connection_lost_once(transport);
 }
 
+/// BUG-474: Interpret a waitid(P_PIDFD, ..., WEXITED|WNOHANG) siginfo_t.
+/// Returns `null` when the kernel reports no state change (si_signo == 0 —
+/// the child is still running and siginfo_t was left unwritten/zeroed).
+pub fn classify_subprocess_siginfo(siginfo: *const std.os.linux.siginfo_t) ?i32 {
+    if (@intFromEnum(siginfo.signo) == 0) {
+        return null;
+    }
+    const CLD_EXITED = 1;
+    const CLD_KILLED = 2;
+    const CLD_DUMPED = 3;
+    return switch (siginfo.code) {
+        CLD_EXITED => siginfo.fields.common.second.sigchld.status,
+        CLD_KILLED, CLD_DUMPED => -siginfo.fields.common.second.sigchld.status,
+        else => 0,
+    };
+}
+
+fn rearm_pidfd_watcher(transport: *SubprocessTransportObject) !void {
+    if (transport.pidfd < 0) return error.InvalidFd;
+    const py_loop = transport.loop orelse return error.LoopClosed;
+    const loop_obj: *LoopObject = @ptrCast(py_loop);
+    const loop_data = utils.get_data_ptr(Loop, loop_obj);
+    if (!loop_data.initialized) return error.LoopClosed;
+
+    python_c.py_incref(@ptrCast(transport));
+    errdefer python_c.py_decref(@ptrCast(transport));
+
+    transport.pidfd_task_id = try loop_data.io.queue(.{
+        .WaitReadable = .{
+            .fd = transport.pidfd,
+            .callback = .{
+                .func = &pidfd_exit_callback,
+                .cleanup = &cleanup_pidfd,
+                .data = .{
+                    .user_data = transport,
+                },
+            },
+        },
+    });
+}
+
+fn finish_pidfd_exit(transport: *SubprocessTransportObject, rc: i32) !void {
+    // BUG-474: Check PyLong_FromLong allocation failure BEFORE dispatching any
+    // Python callbacks so we never enter callbacks with MemoryError pending.
+    const py_rc = python_c.PyLong_FromLong(rc) orelse return error.PythonError;
+    const old_rc = transport.returncode;
+    transport.returncode = py_rc;
+    python_c.py_xdecref(old_rc);
+
+    dispatch_subprocess_exit_callbacks(transport);
+    close_pidfd(transport);
+    const old_popen = transport.popen;
+    transport.popen = null;
+    python_c.py_xdecref(old_popen);
+}
+
 fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     const transport: *SubprocessTransportObject = @ptrCast(@alignCast(data.user_data.?));
     var success = false;
@@ -417,7 +473,38 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
         return;
     }
 
-    var siginfo: std.os.linux.siginfo_t = undefined;
+    // BUG-474: Inspect the io_uring CQE error before calling waitid().
+    const io_uring_err = data.io_uring_err();
+    if (io_uring_err != .SUCCESS) {
+        if (io_uring_err == .CANCELED) {
+            close_pidfd(transport);
+            success = true;
+            return;
+        }
+        if (io_uring_err == .INTR or io_uring_err == .AGAIN) {
+            if (rearm_pidfd_watcher(transport)) |_| {
+                success = true;
+                return;
+            } else |rearm_err| {
+                std.log.warn("pidfd_exit_callback: re-arm after {s} failed: {s}", .{ @tagName(io_uring_err), @errorName(rearm_err) });
+            }
+        } else {
+            std.log.warn("pidfd_exit_callback: poll failed with {s}", .{@tagName(io_uring_err)});
+        }
+        try finish_pidfd_exit(transport, -1);
+        success = true;
+        return;
+    }
+
+    if (transport.pidfd < 0) {
+        try finish_pidfd_exit(transport, -1);
+        success = true;
+        return;
+    }
+
+    // BUG-474: Zero-initialize siginfo so WNOHANG no-state-change leaves
+    // si_signo == 0 instead of uninitialized stack garbage (mirrors BUG-362).
+    var siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
     const res = res: {
         while (true) {
             const r = std.os.linux.waitid(.PIDFD, transport.pidfd, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOHANG, null);
@@ -432,54 +519,39 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     if (res != 0) {
         const errno: u32 = @truncate(~res + 1);
         const err: std.os.linux.E = std.enums.fromInt(std.os.linux.E, @as(@typeInfo(std.os.linux.E).@"enum".tag_type, @intCast(errno))) orelse .INVAL;
-        if (err == .CHILD) {
-            transport.returncode = python_c.PyLong_FromLong(-1);
-            dispatch_subprocess_exit_callbacks(transport);
-            if (transport.pidfd >= 0) {
-                _ = std.os.linux.close(transport.pidfd);
-                transport.pidfd = -1;
+        if (err == .AGAIN) {
+            if (rearm_pidfd_watcher(transport)) |_| {
+                success = true;
+                return;
+            } else |rearm_err| {
+                std.log.warn("pidfd_exit_callback: re-arm after EAGAIN failed: {s}", .{@errorName(rearm_err)});
             }
-            python_c.py_xdecref(transport.popen);
-            transport.popen = null;
-            success = true;
-            return;
+        } else if (err != .CHILD) {
+            // BUG-232: For any waitid error other than ECHILD, do not fall
+            // through to read siginfo.code. EINTR is already handled above.
+            std.log.warn("pidfd_exit_callback: waitid failed with {s}", .{@tagName(err)});
         }
-        // BUG-232: For any waitid error other than ECHILD, return immediately
-        // instead of falling through to read siginfo.code from uninitialized
-        // memory. EINTR is already handled by the loop above.
-        std.log.warn("pidfd_exit_callback: waitid failed with {s}", .{@tagName(err)});
-        transport.returncode = python_c.PyLong_FromLong(-1);
-        dispatch_subprocess_exit_callbacks(transport);
-        if (transport.pidfd >= 0) {
-            _ = std.os.linux.close(transport.pidfd);
-            transport.pidfd = -1;
-        }
-        python_c.py_xdecref(transport.popen);
-        transport.popen = null;
+        try finish_pidfd_exit(transport, -1);
         success = true;
         return;
     }
 
-    const CLD_EXITED = 1;
-    const CLD_KILLED = 2;
-    const CLD_DUMPED = 3;
-
-    const rc: i32 = switch (siginfo.code) {
-        CLD_EXITED => siginfo.fields.common.second.sigchld.status,
-        CLD_KILLED, CLD_DUMPED => -siginfo.fields.common.second.sigchld.status,
-        else => 0,
+    const rc = classify_subprocess_siginfo(&siginfo) orelse {
+        // WNOHANG succeeded with no state change (si_signo == 0): child is
+        // still running. Re-arm the pidfd watcher instead of dispatching a
+        // fabricated exit status.
+        if (rearm_pidfd_watcher(transport)) |_| {
+            success = true;
+            return;
+        } else |rearm_err| {
+            std.log.warn("pidfd_exit_callback: re-arm after WNOHANG no-state-change failed: {s}", .{@errorName(rearm_err)});
+            try finish_pidfd_exit(transport, -1);
+            success = true;
+            return;
+        }
     };
 
-    transport.returncode = python_c.PyLong_FromLong(rc);
-
-    dispatch_subprocess_exit_callbacks(transport);
-
-    if (transport.pidfd >= 0) {
-        _ = std.os.linux.close(transport.pidfd);
-        transport.pidfd = -1;
-    }
-    python_c.py_xdecref(transport.popen);
-    transport.popen = null;
+    try finish_pidfd_exit(transport, rc);
     success = true;
 }
 
@@ -534,4 +606,27 @@ pub fn new_with_pid(protocol: PyObject, loop: *LoopObject, pid: std.posix.pid_t)
     self.connection_lost_notified = false;
 
     return self;
+}
+
+test "BUG-474 classify_subprocess_siginfo handles WNOHANG no-state-change and exit codes" {
+    const empty = std.mem.zeroes(std.os.linux.siginfo_t);
+    try std.testing.expectEqual(@as(?i32, null), classify_subprocess_siginfo(&empty));
+
+    var exited = std.mem.zeroes(std.os.linux.siginfo_t);
+    exited.signo = std.os.linux.SIG.CHLD;
+    exited.code = 1; // CLD_EXITED
+    exited.fields.common.second.sigchld.status = 42;
+    try std.testing.expectEqual(@as(?i32, 42), classify_subprocess_siginfo(&exited));
+
+    var killed = std.mem.zeroes(std.os.linux.siginfo_t);
+    killed.signo = std.os.linux.SIG.CHLD;
+    killed.code = 2; // CLD_KILLED
+    killed.fields.common.second.sigchld.status = 9;
+    try std.testing.expectEqual(@as(?i32, -9), classify_subprocess_siginfo(&killed));
+
+    var dumped = std.mem.zeroes(std.os.linux.siginfo_t);
+    dumped.signo = std.os.linux.SIG.CHLD;
+    dumped.code = 3; // CLD_DUMPED
+    dumped.fields.common.second.sigchld.status = 11;
+    try std.testing.expectEqual(@as(?i32, -11), classify_subprocess_siginfo(&dumped));
 }
