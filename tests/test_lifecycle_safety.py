@@ -708,3 +708,44 @@ def test_bug488_task_init_name_none_and_invalid_args() -> None:
             talyn_zig.Task()
     finally:
         loop.close()
+
+
+def test_bug489_timer_handle_reinit_rejected_keeps_timer_cancellable() -> None:
+    """BUG-489: Re-initializing an already initialized or armed TimerHandle must
+    raise RuntimeError without clobbering state/when or leaving the underlying
+    timer uncancellable."""
+    import contextvars
+    from talyn import talyn_zig
+
+    ctx = contextvars.copy_context()
+
+    # 1. Standalone TimerHandle rejects re-init and stays uncancelled.
+    standalone = talyn_zig.TimerHandle(1.5, ctx)
+    assert standalone.cancelled() is False
+    assert standalone.when() == pytest.approx(1.5)
+    with pytest.raises(RuntimeError, match="already initialized"):
+        standalone.__init__(2.5, ctx)
+    assert standalone.cancelled() is False
+    assert standalone.when() == pytest.approx(1.5)
+
+    # 2. Armed call_later TimerHandle rejects re-init and remains cancellable.
+    loop = Loop()
+    fired: list[bool] = []
+
+    def cb() -> None:
+        fired.append(True)
+
+    try:
+        h = loop.call_later(0.05, cb)
+        orig_when = h.when()
+        with pytest.raises(RuntimeError, match="already initialized"):
+            h.__init__(5.0, ctx)
+        assert h.cancelled() is False
+        assert h.when() == orig_when
+        # cancel() must still disarm the kernel WaitTimer so cb never runs.
+        h.cancel()
+        assert h.cancelled() is True
+        loop.run_until_complete(asyncio.sleep(0.1))
+        assert fired == []
+    finally:
+        loop.close()

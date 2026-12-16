@@ -52,7 +52,17 @@ inline fn z_timer_handle_init(self: *PythonTimerHandleObject, args: ?PyObject, k
     var ts: f64 = 0.0;
     var py_context: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "dO\x00", @ptrCast(&kwlist), &ts, &py_context) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "dO\x00", @ptrCast(&kwlist), &ts, &py_context) == 0) {
+        return error.PythonError;
+    }
+
+    // BUG-489: Reject re-initialization when already initialized or armed
+    // (mirroring Loop and Task in BUG-386). Calling timer_handle_clear here
+    // left the handle STATE_CANCELLED while blocking_task_id remained armed,
+    // making h.cancel() a no-op; queueing async .CancelTimer while resetting
+    // state to STATE_PENDING would let the old CQE clobber the new handle.
+    if (self.handle.contextvars != null or self.handle.blocking_task_id != 0 or self.handle.loop_data != null) {
+        python_c.raise_python_runtime_error("TimerHandle is already initialized\x00");
         return error.PythonError;
     }
 
@@ -71,11 +81,9 @@ inline fn z_timer_handle_init(self: *PythonTimerHandleObject, args: ?PyObject, k
         return error.PythonError;
     }
 
-    if (self.handle.contextvars != null) {
-        _ = timer_handle_clear(self);
-    }
-
     self.handle.contextvars = python_c.py_newref(py_context.?);
+    self.handle.state = Handle.STATE_PENDING;
+    self.handle.thread_safe = false;
 
     const max_time_secs: f64 = @floatFromInt(std.math.maxInt(std.posix.time_t) - 1_000_000_000);
     const safe_ts = @min(ts, max_time_secs);
