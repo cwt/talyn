@@ -64,7 +64,25 @@ fn ensure_fd_limit() void {
     }
 }
 
-fn initialize_talyn_types() !void {
+fn decref_unregistered_dynamic_types(start_idx: usize, end_idx: usize) void {
+    // Save/restore any active Python exception across heap-type decrefs
+    // (BUG-346 ownership discipline: PyErr_SetRaisedException steals `saved_exc`).
+    const saved_exc = python_c.PyErr_GetRaisedException();
+    inline for (dynamic_talyn_types_ptrs, 0..) |ptr, idx| {
+        if (idx >= start_idx and idx < end_idx) {
+            const type_obj: *python_c.PyObject = if (@typeInfo(@TypeOf(ptr.*)) == .optional)
+                @ptrCast(ptr.*.?)
+            else
+                @ptrCast(ptr.*);
+            python_c.py_decref(type_obj);
+        }
+    }
+    if (saved_exc) |exc| {
+        python_c.PyErr_SetRaisedException(exc);
+    }
+}
+
+fn initialize_talyn_types(created_dynamic_count: *usize) !void {
     ensure_fd_limit();
     inline for (static_talyn_types) |v| {
         if (python_c.PyType_Ready(v) < 0) {
@@ -74,38 +92,48 @@ fn initialize_talyn_types() !void {
 
     inline for (dynamic_talyn_modules_init_fns) |func| {
         try func();
+        created_dynamic_count.* += 1;
     }
 }
 
 fn deinitialize_talyn_types() void {
     // BUG-41: Do NOT decref the type objects here. They were added to the
-    // module via `PyModule_AddObject`, which **steals** the reference. When
-    // Python's module cleanup runs, it decrefs them back to 0 (or frees
-    // static types whose refcount was 1 from PyType_Ready). If we also
-    // decref here, the second decref underflows the refcount and causes
-    // use-after-free on interpreter shutdown. The types are now owned by
-    // Python's module machinery; we must not touch their refcounts.
+    // module via `PyModule_AddObjectRef` and our creation reference was already
+    // released, so the module now owns them. If we also decref here, the second
+    // decref underflows the refcount and causes use-after-free on interpreter
+    // shutdown. Any unregistered heap types on a failed init path are released
+    // by `decref_unregistered_dynamic_types` before calling this function.
     //
-    // We still null out the dynamic-type pointer slots so any future
-    // accidental access hits a clear null rather than a dangling pointer.
+    // We still clear the dynamic-type pointer slots so any future accidental
+    // access hits a clear null/undefined rather than a dangling pointer.
     inline for (dynamic_talyn_types_ptrs) |ptr| {
-        ptr.* = undefined;
+        if (@typeInfo(@TypeOf(ptr.*)) == .optional) {
+            ptr.* = null;
+        } else {
+            ptr.* = undefined;
+        }
     }
 }
 
-fn talyn_module_exec(module: *python_c.PyObject) callconv(.c) c_int {
+fn z_talyn_module_exec(module: *python_c.PyObject) !void {
     utils.init_gpa();
     loop.init_module(utils.gpa.allocator());
 
-    utils.PythonImports.initialize_python_imports() catch {
-        return -1;
-    };
+    try utils.PythonImports.initialize_python_imports();
     errdefer utils.PythonImports.release_python_imports();
 
-    initialize_talyn_types() catch {
-        return -1;
-    };
-    errdefer deinitialize_talyn_types();
+    // BUG-484: Perform module initialization inside a `!void` helper so
+    // errdefers actually execute on error, and track created/released dynamic
+    // heap types so any type not yet released is decref'd on partial-init
+    // failure (without double-decrefing types already registered on `module`).
+    var created_dynamic_count: usize = 0;
+    var released_dynamic_count: usize = 0;
+    errdefer {
+        decref_unregistered_dynamic_types(released_dynamic_count, created_dynamic_count);
+        deinitialize_talyn_types();
+    }
+
+    try initialize_talyn_types(&created_dynamic_count);
 
     // Populate the module with the Talyn types.
     // BUG-451: PyModule_AddObject steals a reference only on SUCCESS, so a
@@ -113,16 +141,20 @@ fn talyn_module_exec(module: *python_c.PyObject) callconv(.c) c_int {
     // PyModule_AddObjectRef never steals: the module takes its own reference
     // on success, and we release ours on both paths via py_decref.
     inline for (dynamic_talyn_modules_names, dynamic_talyn_types_ptrs) |name, obj| {
-        const type_obj: *python_c.PyObject = @ptrCast(obj.*);
+        const type_obj: *python_c.PyObject = if (@typeInfo(@TypeOf(obj.*)) == .optional)
+            @ptrCast(obj.*.?)
+        else
+            @ptrCast(obj.*);
         const added = python_c.PyModule_AddObjectRef(module, name, type_obj);
         // A heap type's deallocation can run Python code and replace the
         // error raised by AddObjectRef, so save/restore it around py_decref
         // (BUG-346 ownership discipline: SetRaisedException steals `raised`).
         const raised = python_c.PyErr_GetRaisedException();
         python_c.py_decref(type_obj);
+        released_dynamic_count += 1;
         if (added < 0) {
             if (raised) |exc| python_c.PyErr_SetRaisedException(exc);
-            return -1;
+            return error.PythonError;
         }
     }
 
@@ -130,17 +162,20 @@ fn talyn_module_exec(module: *python_c.PyObject) callconv(.c) c_int {
     // these slots, so the non-stealing AddObjectRef needs no release here.
     inline for (static_talyn_modules_name, static_talyn_types) |name, obj| {
         if (python_c.PyModule_AddObjectRef(module, name, @as(*python_c.PyObject, @ptrCast(obj))) < 0) {
-            return -1;
+            return error.PythonError;
         }
     }
 
     // Declare free-threaded safety when applicable.
     if (@hasDecl(python_c._c, "PyUnstable_Module_SetGIL")) {
         if (python_c.PyUnstable_Module_SetGIL(module, python_c.Py_MOD_GIL_NOT_USED) < 0) {
-            return -1;
+            return error.PythonError;
         }
     }
+}
 
+fn talyn_module_exec(module: *python_c.PyObject) callconv(.c) c_int {
+    z_talyn_module_exec(module) catch return -1;
     return 0;
 }
 
