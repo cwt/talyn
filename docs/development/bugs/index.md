@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 443 |
-| Open | 40 |
+| Fixed | 444 |
+| Open | 39 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -496,7 +496,7 @@ Sorted by bug number. See individual bug files for details.
 | [458](458.md) | Pre-park CQE drain overwrites full completion batches | High | Fixed |
 | [459](459.md) | Hook callback exceptions leave live Python exception on thread state | High | Fixed |
 | [460](460.md) | Task cleanup skipped on outer error completion paths | High | Fixed |
-| [461](461.md) | Fatal exceptions from future done callbacks wrapped in `BaseExceptionGroup` | High | Open |
+| [461](461.md) | Fatal exceptions from future done callbacks wrapped in `BaseExceptionGroup` | High | Fixed |
 | [462](462.md) | `release_dynamic_ring_buffer` leaves pending Python exception | High | Open |
 | [463](463.md) | PseudoSocket `getpeername`/`setsockopt` hit unreachable on closed fd | High | Open |
 | [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Open |

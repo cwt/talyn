@@ -183,3 +183,89 @@ def test_bug486_reentrant_future_init_inline_queue_and_exceptions():
         assert isinstance(exc.exceptions[0], ValueError)
     finally:
         loop.close()
+
+
+def test_bug461_done_callback_fatal_exceptions_propagate():
+    """BUG-461: KeyboardInterrupt and SystemExit raised in future done callbacks
+    must propagate out of run_forever instead of being wrapped in BaseExceptionGroup."""
+    import pytest
+
+    for exc_cls, arg in ((KeyboardInterrupt, "ki"), (SystemExit, 7)):
+        loop = talyn.Loop()
+        handled = []
+        after_ran = []
+
+        def handler(_loop, context):
+            handled.append(context)
+
+        loop.set_exception_handler(handler)
+
+        try:
+            fut = loop.create_future()
+
+            def cb0(_f):
+                raise ValueError("prior non-fatal")
+
+            def cb1(_f):
+                raise exc_cls(arg)
+
+            def cb2(_f):
+                after_ran.append(True)
+
+            fut.add_done_callback(cb0)
+            fut.add_done_callback(cb1)
+            fut.add_done_callback(cb2)
+            fut.set_result(1)
+            loop.call_later(0.05, loop.stop)
+
+            with pytest.raises(exc_cls) as exc_info:
+                loop.run_forever()
+            assert exc_info.value.args == (arg,)
+            assert after_ran == []
+            assert handled == []
+        finally:
+            loop.close()
+
+
+def test_bug461_awaited_future_task_fatal_exceptions_propagate():
+    """BUG-461: a task waking from a Talyn Future via ZigGeneric wakeup_task
+    that raises KeyboardInterrupt or SystemExit (or receives it via set_exception)
+    must abort the loop rather than being wrapped in BaseExceptionGroup."""
+    import asyncio
+    import sys
+
+    import pytest
+
+    # Case 1: task resumes from fut.set_result and calls sys.exit(3)
+    async def main_post_await_exit():
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        async def worker():
+            await fut
+            sys.exit(3)
+
+        _t = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        fut.set_result(None)
+        await asyncio.sleep(5)
+
+    with pytest.raises(SystemExit) as exc_info:
+        talyn.run(main_post_await_exit())
+    assert exc_info.value.code == 3
+
+    # Case 2: future receives KeyboardInterrupt via set_exception while awaited
+    async def main_set_exc_ki():
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        async def worker():
+            await fut
+
+        _t = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        fut.set_exception(KeyboardInterrupt("boom"))
+        await asyncio.sleep(5)
+
+    with pytest.raises(KeyboardInterrupt, match="boom"):
+        talyn.run(main_set_exc_ki())

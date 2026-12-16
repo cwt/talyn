@@ -158,6 +158,14 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
         return;
     }
 
+    // BUG-461: Defer installing any fatal exception until AFTER both
+    // `exceptions_array` and `local_callbacks` have been released so their
+    // decrefs/cleanup run with a clean Python thread state.
+    var fatal_exc: ?PyObject = null;
+    defer if (fatal_exc) |exc| {
+        python_c.PyErr_SetRaisedException(exc);
+    };
+
     // BUG-486: Detach callbacks_queue into a local owned queue before invoking
     // any Python callback, matching CPython's `future._callbacks = []`, and
     // collect exceptions into a local queue. A reentrant `fut.__init__(loop)`
@@ -198,6 +206,12 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
                     utils.handle_zig_function_error(err, {});
 
                     const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
+                    if (python_c.PyErr_GivenExceptionMatches(exc, python_c.PyExc_KeyboardInterrupt.?) != 0 or
+                        python_c.PyErr_GivenExceptionMatches(exc, python_c.PyExc_SystemExit.?) != 0)
+                    {
+                        fatal_exc = exc;
+                        return error.PythonError;
+                    }
                     exceptions_array.append(allocator, exc) catch |err2| {
                         std.log.err("Failed to queue exception from Python callback: {s}", .{@errorName(err2)});
                         python_c.py_decref(exc);
@@ -209,6 +223,12 @@ fn run_python_future_set_callbacks(data: *const CallbackManager.CallbackData) !v
                     utils.handle_zig_function_error(err, {});
 
                     const exc = python_c.PyErr_GetRaisedException() orelse return error.PythonError;
+                    if (python_c.PyErr_GivenExceptionMatches(exc, python_c.PyExc_KeyboardInterrupt.?) != 0 or
+                        python_c.PyErr_GivenExceptionMatches(exc, python_c.PyExc_SystemExit.?) != 0)
+                    {
+                        fatal_exc = exc;
+                        return error.PythonError;
+                    }
                     exceptions_array.append(allocator, exc) catch |err2| {
                         std.log.err("Failed to queue exception from Zig callback: {s}", .{@errorName(err2)});
                         python_c.py_decref(exc);
