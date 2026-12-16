@@ -251,7 +251,7 @@ fn dispatch_completion_batch(
     }
 }
 
-pub fn execute_hooks(self: *Loop, hook_type: Loop.HookType) !void {
+pub fn execute_hooks(self: *Loop, hook_type: Loop.HookType, loop_obj: ?*Loop.Python.LoopObject) !void {
     const idx = @intFromEnum(hook_type);
     const hooks = self.get_hooks_list(hook_type);
 
@@ -292,7 +292,21 @@ pub fn execute_hooks(self: *Loop, hook_type: Loop.HookType) !void {
         self.mutex.unlock();
 
         if (!cancelled) {
-            cb.func(&cb.data) catch continue;
+            cb.func(&cb.data) catch |err| {
+                // BUG-459: Consume Python exceptions immediately so subsequent
+                // hooks and C-API calls run with a clean thread state. Route
+                // non-fatal exceptions to loop.call_exception_handler and let
+                // KeyboardInterrupt/SystemExit abort run_forever. Native Zig
+                // errors from internal hooks (e.g. WriteTransport flush) leave
+                // no Python exception set and are skipped so remaining hooks run.
+                if (!builtin.is_test and (err == error.PythonError or python_c.PyErr_Occurred() != null)) {
+                    if (loop_obj) |lo| {
+                        try dispatch_protocol_callback_exception(lo, "Exception in event loop hook callback\x00");
+                    } else {
+                        python_c.PyErr_Clear();
+                    }
+                }
+            };
         }
 
         if (n == end_node) break;
@@ -607,12 +621,12 @@ pub fn start(self: *Loop, loop_obj: *Loop.Python.LoopObject) !void {
         // Protocol methods may call loop.call_soon() which needs the mutex.
         try dispatch_completion_batch(self, loop_obj);
 
-        if (self.check_hooks.len != 0) try execute_hooks(self, .check);
+        if (self.check_hooks.len != 0) try execute_hooks(self, .check, loop_obj);
 
         const callbacks_executed = try call_once(ready_tasks_queue, ready_tasks_queue_max_capacity, loop_obj);
 
-        if (self.idle_hooks.len != 0) try execute_hooks(self, .idle);
-        if (self.prepare_hooks.len != 0) try execute_hooks(self, .prepare);
+        if (self.idle_hooks.len != 0) try execute_hooks(self, .idle, loop_obj);
+        if (self.prepare_hooks.len != 0) try execute_hooks(self, .prepare, loop_obj);
         wait_for_blocking_events = (callbacks_executed == 0 and self.idle_hooks.len == 0);
     }
 }

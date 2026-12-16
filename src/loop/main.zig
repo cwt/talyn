@@ -396,7 +396,7 @@ test "BUG-454 execute_hooks safe when hook removes later hook and self" {
         .data = .{ .user_data = &st },
     });
 
-    try Runner.execute_hooks(loop, .prepare);
+    try Runner.execute_hooks(loop, .prepare, null);
 
     try std.testing.expectEqual(@as(usize, 1), st.h1_calls);
     try std.testing.expectEqual(@as(usize, 0), st.h2_calls);
@@ -405,6 +405,51 @@ test "BUG-454 execute_hooks safe when hook removes later hook and self" {
 
     if (st.node3) |n3| loop.remove_hook(.prepare, n3);
     try std.testing.expectEqual(@as(usize, 0), loop.prepare_hooks.len);
+}
+
+test "BUG-459 execute_hooks advances past failing native hook" {
+    const allocator = std.testing.allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+
+    try loop.init(allocator, 1024);
+    defer loop.release();
+
+    const State = struct {
+        h1_calls: usize = 0,
+        h2_calls: usize = 0,
+
+        fn cb1(data: *const CallbackManager.CallbackData) !void {
+            const s: *@This() = @ptrCast(@alignCast(data.user_data.?));
+            s.h1_calls += 1;
+            return error.OutOfMemory;
+        }
+
+        fn cb2(data: *const CallbackManager.CallbackData) !void {
+            const s: *@This() = @ptrCast(@alignCast(data.user_data.?));
+            s.h2_calls += 1;
+        }
+    };
+
+    var st = State{};
+    const n1 = try loop.add_hook(.prepare, .{
+        .func = &State.cb1,
+        .cleanup = null,
+        .data = .{ .user_data = &st },
+    });
+    const n2 = try loop.add_hook(.prepare, .{
+        .func = &State.cb2,
+        .cleanup = null,
+        .data = .{ .user_data = &st },
+    });
+    defer {
+        loop.remove_hook(.prepare, n1);
+        loop.remove_hook(.prepare, n2);
+    }
+
+    try Runner.execute_hooks(loop, .prepare, null);
+    try std.testing.expectEqual(@as(usize, 1), st.h1_calls);
+    try std.testing.expectEqual(@as(usize, 1), st.h2_calls);
 }
 
 test "syscall optimization" {

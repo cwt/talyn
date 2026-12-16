@@ -237,3 +237,109 @@ def test_bug454_hook_readds_itself_no_infinite_loop():
         assert runs == 3
 
     talyn.run(main())
+
+
+def test_bug459_hook_exception_routed_and_next_hook_runs():
+    """BUG-459: a hook raising a normal Python exception must clear the thread
+    state, route via call_exception_handler, and let subsequent hooks run cleanly."""
+    for hook_type in (0, 1, 2):
+        loop = talyn.Loop()
+        try:
+            errors = []
+            events = []
+            handles = {}
+
+            def exc_handler(l, context):
+                errors.append(context)
+
+            loop.set_exception_handler(exc_handler)
+
+            def failing_hook():
+                events.append("h1")
+                h1 = handles.pop("h1", None)
+                if h1 is not None:
+                    h1.cancel()
+                raise ValueError(f"hook failure {hook_type}")
+
+            def following_hook():
+                events.append("h2")
+                h2 = handles.pop("h2", None)
+                if h2 is not None:
+                    h2.cancel()
+                loop.call_soon(loop.stop)
+
+            handles["h1"] = loop._add_hook(hook_type, failing_hook)
+            handles["h2"] = loop._add_hook(hook_type, following_hook)
+
+            # Ensure at least one poll cycle runs for check hooks too.
+            loop.call_later(0.005, lambda_free_noop)
+            loop.run_forever()
+
+            assert events == ["h1", "h2"]
+            assert len(errors) == 1
+            assert isinstance(errors[0].get("exception"), ValueError)
+            assert f"hook failure {hook_type}" in str(errors[0]["exception"])
+        finally:
+            loop.close()
+
+
+def lambda_free_noop():
+    pass
+
+
+def test_bug459_lone_prepare_hook_exception_does_not_abort_or_stall():
+    """BUG-459: a lone prepare hook raising ValueError right before poll must
+    route to call_exception_handler rather than stalling and aborting run_forever."""
+    loop = talyn.Loop()
+    try:
+        errors = []
+        holder = [None]
+
+        def exc_handler(l, context):
+            errors.append(context)
+
+        loop.set_exception_handler(exc_handler)
+
+        def prepare_boom():
+            if holder[0] is not None:
+                holder[0].cancel()
+                holder[0] = None
+            raise ValueError("lone prepare boom")
+
+        holder[0] = loop._add_hook(0, prepare_boom)
+        loop.call_later(0.01, loop.stop)
+        loop.run_forever()
+
+        assert len(errors) == 1
+        assert isinstance(errors[0].get("exception"), ValueError)
+    finally:
+        loop.close()
+
+
+def test_bug459_hook_fatal_exceptions_propagate():
+    """BUG-459: KeyboardInterrupt and SystemExit raised by a hook must propagate
+    out of run_forever even when another hook follows."""
+    import pytest
+
+    for exc_cls in (KeyboardInterrupt, SystemExit):
+        loop = talyn.Loop()
+        try:
+            after_called = []
+
+            def fatal_hook():
+                raise exc_cls("stop now")
+
+            def after_hook():
+                after_called.append(True)
+
+            h1 = loop._add_hook(0, fatal_hook)
+            h2 = loop._add_hook(0, after_hook)
+            try:
+                with pytest.raises(exc_cls):
+                    loop.run_forever()
+            finally:
+                h1.cancel()
+                h2.cancel()
+            assert after_called == []
+        finally:
+            loop.close()

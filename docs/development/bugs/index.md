@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 441 |
-| Open | 42 |
+| Fixed | 442 |
+| Open | 41 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -494,7 +494,7 @@ Sorted by bug number. See individual bug files for details.
 | [456](456.md) | `create_socket_connection` uses future after creation-data deinit | Critical | Fixed |
 | [457](457.md) | Handle GC traversal visits stale `python_payload` pointers after clear | Critical | Fixed |
 | [458](458.md) | Pre-park CQE drain overwrites full completion batches | High | Fixed |
-| [459](459.md) | Hook callback exceptions leave live Python exception on thread state | High | Open |
+| [459](459.md) | Hook callback exceptions leave live Python exception on thread state | High | Fixed |
 | [460](460.md) | Task cleanup skipped on outer error completion paths | High | Open |
 | [461](461.md) | Fatal exceptions from future done callbacks wrapped in `BaseExceptionGroup` | High | Open |
 | [462](462.md) | `release_dynamic_ring_buffer` leaves pending Python exception | High | Open |
