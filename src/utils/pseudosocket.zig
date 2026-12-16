@@ -51,8 +51,22 @@ fn sockaddr_to_py_object(addr: *const std.posix.sockaddr.storage, addrlen: std.p
     };
 }
 
+fn raise_os_error(err_code: std.os.linux.E, msg: [:0]const u8) void {
+    const exc = python_c.PyObject_CallFunction(
+        python_c.PyExc_OSError,
+        "is\x00",
+        @as(c_int, @intCast(@intFromEnum(err_code))),
+        msg.ptr,
+    ) orelse return;
+    python_c.PyErr_SetRaisedException(exc);
+}
+
 fn pseudosocket_getsockname(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
+    if (instance.closed or instance.fd < 0) {
+        raise_os_error(.BADF, "Bad file descriptor\x00");
+        return null;
+    }
     var addr: std.posix.sockaddr.storage = undefined;
     var addrlen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
 
@@ -61,8 +75,9 @@ fn pseudosocket_getsockname(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.
     // C errno TLS) and mis-decodes raw syscall returns - any error other
     // than -1 read as SUCCESS and this returned a garbage address. Use the
     // raw-syscall decoder instead.
-    if (utils.getSyscallErrno(rc) != .SUCCESS) {
-        python_c.raise_python_runtime_error("getsockname failed\x00");
+    const err = utils.getSyscallErrno(rc);
+    if (err != .SUCCESS) {
+        raise_os_error(err, "getsockname failed\x00");
         return null;
     }
 
@@ -71,13 +86,21 @@ fn pseudosocket_getsockname(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.
 
 fn pseudosocket_getpeername(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
+    if (instance.closed or instance.fd < 0) {
+        raise_os_error(.BADF, "Bad file descriptor\x00");
+        return null;
+    }
     var addr: std.posix.sockaddr.storage = undefined;
     var addrlen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
 
-    std.posix.getpeername(instance.fd, @ptrCast(&addr), &addrlen) catch {
-        python_c.raise_python_runtime_error("getpeername failed\x00");
+    // BUG-463: std.posix.getpeername maps EBADF/EFAULT/EINVAL to unreachable.
+    // Use raw syscall + utils.getSyscallErrno to guarantee panic-free IO errors.
+    const rc = std.os.linux.getpeername(instance.fd, @ptrCast(&addr), &addrlen);
+    const err = utils.getSyscallErrno(rc);
+    if (err != .SUCCESS) {
+        raise_os_error(err, "getpeername failed\x00");
         return null;
-    };
+    }
 
     return sockaddr_to_py_object(&addr, addrlen);
 }
@@ -154,20 +177,40 @@ fn pseudosocket_setsockopt(self: ?*PseudoSocketObject, args: ?PyObject) callconv
             python_c.raise_python_value_error("setsockopt() value out of range\x00");
             return null;
         };
-        std.posix.setsockopt(instance.fd, level, optname, std.mem.asBytes(&value)) catch {
-            python_c.raise_python_value_error("setsockopt() failed\x00");
+        if (instance.closed or instance.fd < 0) {
+            raise_os_error(.BADF, "Bad file descriptor\x00");
             return null;
-        };
+        }
+        // BUG-463: std.posix.setsockopt maps EBADF/ENOTSOCK/EINVAL/EFAULT to
+        // unreachable. Use raw syscall + utils.getSyscallErrno instead.
+        const val_bytes = std.mem.asBytes(&value);
+        const rc = std.os.linux.setsockopt(instance.fd, level, optname, val_bytes.ptr, @intCast(val_bytes.len));
+        const err = utils.getSyscallErrno(rc);
+        if (err != .SUCCESS) {
+            raise_os_error(err, "setsockopt() failed\x00");
+            return null;
+        }
         return python_c.get_py_none();
     }
     _ = python_c.PyErr_Clear();
     if (python_c.PyBytes_Check(value_obj) != 0) {
+        if (instance.closed or instance.fd < 0) {
+            raise_os_error(.BADF, "Bad file descriptor\x00");
+            return null;
+        }
         const buf_ptr: [*]const u8 = @ptrCast(python_c.PyBytes_AsString(value_obj));
-        const buf_len: usize = @intCast(python_c.PyBytes_Size(value_obj));
-        std.posix.setsockopt(instance.fd, level, optname, buf_ptr[0..buf_len]) catch {
-            python_c.raise_python_value_error("setsockopt() failed\x00");
+        const buf_len_signed = python_c.PyBytes_Size(value_obj);
+        if (buf_len_signed < 0) return null;
+        const buf_len: std.posix.socklen_t = std.math.cast(std.posix.socklen_t, buf_len_signed) orelse {
+            python_c.raise_python_value_error("setsockopt() buffer too large\x00");
             return null;
         };
+        const rc = std.os.linux.setsockopt(instance.fd, level, optname, buf_ptr, buf_len);
+        const err = utils.getSyscallErrno(rc);
+        if (err != .SUCCESS) {
+            raise_os_error(err, "setsockopt() failed\x00");
+            return null;
+        }
         return python_c.get_py_none();
     }
     python_c.raise_python_type_error("setsockopt() value must be int or bytes\x00");
@@ -221,9 +264,14 @@ fn pseudosocket_getsockopt(self: ?*PseudoSocketObject, args: ?PyObject) callconv
             return_bytes = true;
         }
     }
+    if (instance.closed or instance.fd < 0) {
+        raise_os_error(.BADF, "Bad file descriptor\x00");
+        return null;
+    }
     const rc = std.os.linux.getsockopt(instance.fd, level, optname, &buf, &buflen);
-    if (@as(isize, @bitCast(rc)) != 0) {
-        python_c.raise_python_value_error("getsockopt() failed\x00");
+    const err = utils.getSyscallErrno(rc);
+    if (err != .SUCCESS) {
+        raise_os_error(err, "getsockopt() failed\x00");
         return null;
     }
     // If no non-zero buflen argument was supplied and the option fits in a
@@ -256,9 +304,14 @@ fn pseudosocket_getblocking(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.
 
 fn pseudosocket_dup(self: ?*PseudoSocketObject, _: ?PyObject) callconv(.c) ?PyObject {
     const instance = self.?;
+    if (instance.closed or instance.fd < 0) {
+        raise_os_error(.BADF, "Bad file descriptor\x00");
+        return null;
+    }
     const new_fd = std.os.linux.dup(instance.fd);
-    if (@as(isize, @bitCast(new_fd)) < 0) {
-        python_c.raise_python_value_error("dup() failed\x00");
+    const err = utils.getSyscallErrno(new_fd);
+    if (err != .SUCCESS) {
+        raise_os_error(err, "dup() failed\x00");
         return null;
     }
     const fd: std.posix.fd_t = @intCast(new_fd);

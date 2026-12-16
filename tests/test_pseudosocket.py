@@ -544,3 +544,76 @@ def test_bug361_getsockopt_bounds():
         server_sock.close()
 
     talyn.run(main())
+
+
+def test_bug463_pseudosocket_closed_and_einval_no_unreachable_panic():
+    """BUG-463: getpeername/setsockopt on closed fd (EBADF) or invalid optlen
+    (EINVAL) must raise OSError instead of hitting std.posix unreachable."""
+    import errno
+
+    async def main():
+        loop = asyncio.get_running_loop()
+
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_sock.bind(("127.0.0.1", 0))
+        server_sock.listen(1)
+        addr = server_sock.getsockname()
+
+        def run_server():
+            client, _ = server_sock.accept()
+            client.recv(16)
+            client.close()
+
+        server_task = loop.run_in_executor(None, run_server)
+
+        _, writer = await asyncio.open_connection(*addr)
+        transport = writer.transport
+        sock = transport.get_extra_info("socket")
+        assert sock is not None
+
+        # Invalid option length on an OPEN PseudoSocket triggers EINVAL in kernel.
+        with pytest.raises(OSError) as einval_exc:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"x")
+        assert einval_exc.value.errno == errno.EINVAL
+
+        # Explicit close() sets fd = -1; subsequent calls must raise OSError(EBADF).
+        sock.close()
+        for fn in (
+            sock.getpeername,
+            sock.getsockname,
+            sock.dup,
+        ):
+            with pytest.raises(OSError) as ebadf_exc:
+                fn()
+            assert ebadf_exc.value.errno == errno.EBADF
+
+        with pytest.raises(OSError) as ebadf_int:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        assert ebadf_int.value.errno == errno.EBADF
+
+        with pytest.raises(OSError) as ebadf_bytes:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x00" * 8)
+        assert ebadf_bytes.value.errno == errno.EBADF
+
+        with pytest.raises(OSError) as ebadf_get:
+            sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+        assert ebadf_get.value.errno == errno.EBADF
+
+        # Calling get_extra_info("peername") with already-closed cached PseudoSocket
+        # must also raise OSError(EBADF) rather than panicking.
+        with pytest.raises(OSError) as peer_exc:
+            transport.get_extra_info("peername")
+        assert peer_exc.value.errno == errno.EBADF
+
+        writer.close()
+        await writer.wait_closed()
+        await server_task
+        server_sock.close()
+
+        # Saved PseudoSocket after transport teardown (invalidate_socket) must
+        # also raise OSError(EBADF).
+        with pytest.raises(OSError) as torn_exc:
+            sock.getpeername()
+        assert torn_exc.value.errno == errno.EBADF
+
+    talyn.run(main())
