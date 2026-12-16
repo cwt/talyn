@@ -138,11 +138,13 @@ pub fn lookup(
             // via the arena allocator — ArenaAllocator.free is a no-op for
             // foreign pointers, so every IP-literal cache entry's resolved
             // slice leaked from the GPA on eviction/update.
-            const slice = cache_slot.allocator.dupe(utils.Address, resolved_buf[0..n]) catch return null;
-            const new_rec = cache_slot.create_new_record_from_resolved(parsed_hostname, slice, 60) catch {
-                cache_slot.allocator.free(slice);
-                return null;
-            };
+            // BUG-477: Propagate OOM instead of returning null — callers
+            // interpret a null return (when callback != null) as an async
+            // query already queued and transfer ownership of creation state
+            // to a callback that would never run, hanging the future forever.
+            const slice = try cache_slot.allocator.dupe(utils.Address, resolved_buf[0..n]);
+            errdefer cache_slot.allocator.free(slice);
+            const new_rec = try cache_slot.create_new_record_from_resolved(parsed_hostname, slice, 60);
             return new_rec.get_address_list();
         }
 
@@ -404,4 +406,41 @@ test "BUG-365: IP-literal seed slices survive eviction with balanced allocation"
     // Drive one final eviction cycle through an explicit cache teardown
     // (deferred loop.release() covers the rest) - both paths free with
     // the allocator that owned the memory.
+}
+
+test "BUG-477: DNS.lookup propagates OOM on synchronous IP-literal cache insertion" {
+    const allocator = std.testing.allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+    try loop.init(allocator, 64);
+    defer loop.release();
+
+    const dummy_cb = CallbackManager.Callback{
+        .func = struct {
+            fn cb(_: *const CallbackManager.CallbackData) !void {}
+        }.cb,
+        .cleanup = null,
+        .data = .{ .user_data = null },
+    };
+
+    const host = "127.0.0.1";
+    const cache_slot = loop.dns.get_cache_slot(host);
+    const saved_alloc = cache_slot.allocator;
+    defer cache_slot.allocator = saved_alloc;
+
+    // 1. Fail on the very first allocation (cache_slot.allocator.dupe).
+    var fa0 = std.testing.FailingAllocator.init(saved_alloc, .{ .fail_index = 0 });
+    cache_slot.allocator = fa0.allocator();
+    try std.testing.expectError(error.OutOfMemory, loop.dns.lookup(host, &dummy_cb, null));
+
+    // 2. Let dupe succeed and fail inside create_new_record_from_resolved;
+    //    errdefer must free `slice` and propagate OutOfMemory cleanly.
+    var fa1 = std.testing.FailingAllocator.init(saved_alloc, .{ .fail_index = 1 });
+    cache_slot.allocator = fa1.allocator();
+    try std.testing.expectError(error.OutOfMemory, loop.dns.lookup(host, &dummy_cb, null));
+
+    // 3. With the real allocator restored, lookup succeeds synchronously.
+    cache_slot.allocator = saved_alloc;
+    const addrs = (try loop.dns.lookup(host, &dummy_cb, null)) orelse return error.ExpectedAddresses;
+    try std.testing.expect(addrs.len >= 1);
 }

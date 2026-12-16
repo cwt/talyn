@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 460 |
-| Open | 23 |
+| Fixed | 461 |
+| Open | 22 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -512,7 +512,7 @@ Sorted by bug number. See individual bug files for details.
 | [474](474.md) | `pidfd_exit_callback` reads uninitialized `siginfo_t` on WNOHANG no-state-change | High | Fixed |
 | [475](475.md) | Datagram heap receive buffer leaks if cleanup runs after loop close | Medium | Fixed |
 | [476](476.md) | `create_server` `sock=` dup fd leaks before StreamServer ownership | Medium | Fixed |
-| [477](477.md) | DNS lookup OOM returns `null` without callback or exception | Medium | Open |
+| [477](477.md) | DNS lookup OOM returns `null` without callback or exception | Medium | Fixed |
 | [478](478.md) | Cancelled `create_transport_and_set_future_result` leaves future pending | Low | Open |
 | [479](479.md) | `create_connection` kwargs family/proto/local_addr/flags never applied | Medium | Open |
 | [480](480.md) | `parse_vector_call_kwargs` overwrites prefilled slots without releasing | Medium | Open |
