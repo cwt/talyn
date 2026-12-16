@@ -323,3 +323,35 @@ def test_bug457_handle_gc_traverse_no_stale_or_borrowed_payload_refs() -> None:
     gc.collect()
     assert gc.get_referents(h) == [ctx]
     assert len(gc.get_referents(th)) >= 1
+
+
+def test_bug462_loop_close_clears_pending_exception_from_ring_release() -> None:
+    """BUG-462: a queued execute_task_throw failing during loop.close() ready-queue
+    drain (because call_done_callbacks rejects !loop.initialized) must clear the
+    Python exception before cleanup and return cleanly without SystemError."""
+
+    class FalseBlockingAwaitable:
+        _asyncio_future_blocking = False
+
+        def __await__(self):
+            yield self
+
+    loop = Loop()
+
+    async def coro():
+        await FalseBlockingAwaitable()
+
+    def on_done(_fut):
+        return None
+
+    task = loop.create_task(coro())
+    task.add_done_callback(on_done)
+    # Stop in the same tick right after coro's first step queues execute_task_throw
+    # onto the next ready queue.
+    loop.call_soon(loop.stop)
+    loop.run_forever()
+
+    # Must not raise SystemError ("returned a result with an exception set").
+    loop.close()
+    assert task.done()
+    assert isinstance(task.exception(), RuntimeError)

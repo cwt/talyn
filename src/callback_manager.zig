@@ -418,6 +418,12 @@ pub fn release_dynamic_ring_buffer(
         callback.data.set_cancelled(true);
         callback.func(&callback.data) catch |err| {
             std.log.err("callback error in release: {s}", .{@errorName(err)});
+            // BUG-462: Clear any Python exception left on the thread state
+            // before running cleanup (whose py_decref can invoke Python
+            // destructors) and before loop.close() returns to Python.
+            if (!builtin.is_test and (err == error.PythonError or python_c.PyErr_Occurred() != null)) {
+                python_c.PyErr_Clear();
+            }
             if (callback.cleanup) |cleanup| {
                 cleanup(callback.data.user_data);
             }
