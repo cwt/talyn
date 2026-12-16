@@ -301,14 +301,30 @@ pub fn process_dns_response(data: *const CallbackManager.CallbackData) !void {
                 var offset: usize = 12;
                 var qi: u16 = 0;
                 while (qi < qdcount) : (qi += 1) {
-                    offset = skip_name(response, offset) orelse break;
-                    if (offset + 4 > bytes) break;
+                    offset = skip_name(response, offset) orelse {
+                        try reject_slot_response_and_continue(server_data, matched_slot);
+                        return;
+                    };
+                    if (offset + 4 > bytes) {
+                        try reject_slot_response_and_continue(server_data, matched_slot);
+                        return;
+                    }
                     offset += 4; // Skip QTYPE and QCLASS
                 }
 
+                // BUG-499: Stage answers per packet so any malformed RR in the
+                // answer section rejects the entire packet without committing
+                // partial answers, lowering min_ttl, or crediting the response.
+                const arena_alloc = control_data.arena.allocator();
+                var staged_results: std.ArrayList(utils.Address) = .empty;
+                defer staged_results.deinit(arena_alloc);
+                var staged_ptrs: std.ArrayList([]u8) = .empty;
+                defer staged_ptrs.deinit(arena_alloc);
+                var staged_min_ttl: u32 = server_data.min_ttl;
+
                 // Parse answer records.
                 var answers_left: u16 = ancount;
-                while (answers_left > 0) {
+                while (answers_left > 0) : (answers_left -= 1) {
                     var result: utils.Address = .{ .any = .{ .family = 0, .data = @splat(0) } };
                     var ptr_name: ?[]u8 = null;
                     var ttl: u32 = std.math.maxInt(u32);
@@ -319,20 +335,39 @@ pub fn process_dns_response(data: *const CallbackManager.CallbackData) !void {
                         &result,
                         &ptr_name,
                         &ttl,
-                        control_data.arena.allocator(),
-                    ) orelse break;
+                        arena_alloc,
+                    ) catch |err| switch (err) {
+                        error.MalformedDnsResponse => {
+                            try reject_slot_response_and_continue(server_data, matched_slot);
+                            return;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
 
                     offset = new_offset;
                     if (ptr_name) |name| {
-                        try server_data.ptr_results.append(control_data.arena.allocator(), name);
-                        server_data.min_ttl = @min(server_data.min_ttl, ttl);
+                        try staged_ptrs.append(arena_alloc, name);
+                        staged_min_ttl = @min(staged_min_ttl, ttl);
                     } else if (result.any.family != 0) {
-                        try server_data.results.append(control_data.arena.allocator(), result);
-                        server_data.min_ttl = @min(server_data.min_ttl, ttl);
+                        try staged_results.append(arena_alloc, result);
+                        staged_min_ttl = @min(staged_min_ttl, ttl);
                     }
-
-                    answers_left -= 1;
                 }
+
+                // Commit staged results atomically after all RRs parsed cleanly.
+                if (staged_ptrs.items.len > 0) {
+                    try server_data.ptr_results.ensureUnusedCapacity(arena_alloc, staged_ptrs.items.len);
+                }
+                if (staged_results.items.len > 0) {
+                    try server_data.results.ensureUnusedCapacity(arena_alloc, staged_results.items.len);
+                }
+                if (staged_ptrs.items.len > 0) {
+                    server_data.ptr_results.appendSliceAssumeCapacity(staged_ptrs.items);
+                }
+                if (staged_results.items.len > 0) {
+                    server_data.results.appendSliceAssumeCapacity(staged_results.items);
+                }
+                server_data.min_ttl = staged_min_ttl;
             }
         }
     }
@@ -504,4 +539,209 @@ test "BUG-433: process_dns_response ignores duplicate reply for already-answered
     try std.testing.expectEqual(@as(usize, 0), servers[0].results.items.len);
     try std.testing.expectEqual(@as(u32, 1), servers[0].responses_received);
     try std.testing.expect(!control_data.resolved);
+}
+
+test "BUG-499: process_dns_response rejects entire packet on mid-section malformed answer" {
+    var stub_loop: Loop = undefined;
+    stub_loop.initialized = false;
+
+    const control_data = try std.testing.allocator.create(ControlData);
+    defer std.testing.allocator.destroy(control_data);
+    control_data.* = ControlData{
+        .allocator = std.testing.allocator,
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .loop = &stub_loop,
+        .user_callbacks = .empty,
+        .record = undefined,
+        .queries_data = undefined,
+        .tasks_finished = 0,
+        .resolved = false,
+        .record_evicted = false,
+        .node = null,
+    };
+    defer control_data.arena.deinit();
+
+    var slots: [1]QuerySlot = .{.{ .id = 0x5678, .len = 19, .answered = false }};
+    const question = [_]u8{ 0x01, 'a', 0x00, 0x00, 0x01, 0x00, 0x01 };
+    @memcpy(slots[0].buf[12..19], &question);
+    var host_credits = [_]u16{0};
+
+    const server0: ServerQueryData = .{
+        .loop = &stub_loop,
+        .socket_fd = -1,
+        .hostnames_array = .{ .array = &.{}, .len = 1 },
+        .control_data = control_data,
+        .queries = &slots,
+        .responses_per_hostname = &host_credits,
+        .results = .empty,
+        .ptr_results = .empty,
+        .responses_received = 0,
+    };
+    // Keep a second active server so server 0 releasing does not finalize lookup.
+    var servers: [2]ServerQueryData = .{ server0, server0 };
+    control_data.queries_data = servers[0..];
+
+    // Response claims ANCOUNT=2: first RR is a valid A record (127.0.0.1, TTL=60),
+    // second RR is an A record with truncated RDLENGTH=2.
+    const pkt = [_]u8{
+        0x56, 0x78, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'a',  0x00, 0x00, 0x01, 0x00, 0x01, // question
+        // RR 1: valid A 127.0.0.1 (TTL=60)
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x3C, 0x00, 0x04, 127,  0,
+        0,    1,
+        // RR 2: malformed A with RDLENGTH=2
+           0xC0, 0x0C, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x02,
+        10,   0,
+    };
+    @memcpy(servers[0].recv_buf[0..pkt.len], &pkt);
+
+    var cb_data: CallbackManager.CallbackData = .{ .user_data = &servers[0] };
+    cb_data.set_io(@intCast(pkt.len), .SUCCESS);
+    try process_dns_response(&cb_data);
+
+    // Entire packet must be rejected: no partial A record committed, min_ttl untouched,
+    // per-hostname response credit untouched, and lookup remains unresolved for server 1.
+    try std.testing.expectEqual(@as(usize, 0), servers[0].results.items.len);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), servers[0].min_ttl);
+    try std.testing.expectEqual(@as(u16, 0), host_credits[0]);
+    try std.testing.expect(slots[0].answered);
+    try std.testing.expect(servers[0].finished);
+    try std.testing.expect(!control_data.resolved);
+}
+
+test "BUG-499: process_dns_response rejects malformed PTR answer without resolving" {
+    var stub_loop: Loop = undefined;
+    stub_loop.initialized = false;
+
+    const control_data = try std.testing.allocator.create(ControlData);
+    defer std.testing.allocator.destroy(control_data);
+    control_data.* = ControlData{
+        .allocator = std.testing.allocator,
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .loop = &stub_loop,
+        .user_callbacks = .empty,
+        .record = undefined,
+        .queries_data = undefined,
+        .tasks_finished = 0,
+        .resolved = false,
+        .record_evicted = false,
+        .node = null,
+    };
+    defer control_data.arena.deinit();
+
+    var slots: [1]QuerySlot = .{.{ .id = 0x9ABC, .len = 19, .answered = false }};
+    const question = [_]u8{ 0x01, 'p', 0x00, 0x00, 0x0C, 0x00, 0x01 };
+    @memcpy(slots[0].buf[12..19], &question);
+    var host_credits = [_]u16{0};
+
+    const server0: ServerQueryData = .{
+        .loop = &stub_loop,
+        .socket_fd = -1,
+        .hostnames_array = .{ .array = &.{}, .len = 1 },
+        .control_data = control_data,
+        .queries = &slots,
+        .responses_per_hostname = &host_credits,
+        .results = .empty,
+        .ptr_results = .empty,
+        .responses_received = 0,
+    };
+    var servers: [2]ServerQueryData = .{ server0, server0 };
+    control_data.queries_data = servers[0..];
+
+    // ANCOUNT=2: first PTR is valid ("ok"), second PTR has invalid compression pointer (\xC0\xFF).
+    const pkt = [_]u8{
+        0x9A, 0xBC, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'p',  0x00, 0x00, 0x0C, 0x00, 0x01, // question
+        // RR 1: valid PTR "ok" (TTL=45)
+        0xC0, 0x0C, 0x00, 0x0C, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x2D, 0x00, 0x04, 0x02, 'o',
+        'k',  0x00,
+        // RR 2: malformed PTR (\xC0\xFF out-of-range pointer)
+        0xC0, 0x0C, 0x00, 0x0C, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x2D, 0x00, 0x02,
+        0xC0, 0xFF,
+    };
+    @memcpy(servers[0].recv_buf[0..pkt.len], &pkt);
+
+    var cb_data: CallbackManager.CallbackData = .{ .user_data = &servers[0] };
+    cb_data.set_io(@intCast(pkt.len), .SUCCESS);
+    try process_dns_response(&cb_data);
+
+    try std.testing.expectEqual(@as(usize, 0), servers[0].ptr_results.items.len);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), servers[0].min_ttl);
+    try std.testing.expectEqual(@as(u16, 0), host_credits[0]);
+    try std.testing.expect(slots[0].answered);
+    try std.testing.expect(servers[0].finished);
+    try std.testing.expect(!control_data.resolved);
+}
+
+test "BUG-499: process_dns_response commits staged multi-RR answers when all records are valid" {
+    const allocator = std.testing.allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+    try loop.init(allocator, 64);
+    defer loop.release();
+
+    const control_data = try allocator.create(ControlData);
+    defer allocator.destroy(control_data);
+    control_data.* = ControlData{
+        .allocator = allocator,
+        .arena = std.heap.ArenaAllocator.init(allocator),
+        .loop = loop,
+        .user_callbacks = .empty,
+        .record = undefined,
+        .queries_data = undefined,
+        .tasks_finished = 0,
+        .resolved = false,
+        .record_evicted = true,
+        .node = null,
+    };
+    defer control_data.arena.deinit();
+
+    var slots: [1]QuerySlot = .{.{ .id = 0x2468, .len = 19, .answered = false }};
+    const question = [_]u8{ 0x01, 'a', 0x00, 0x00, 0x01, 0x00, 0x01 };
+    @memcpy(slots[0].buf[12..19], &question);
+    var host_credits = [_]u16{0};
+
+    const server0: ServerQueryData = .{
+        .loop = loop,
+        .socket_fd = -1,
+        .hostnames_array = .{ .array = &.{}, .len = 1 },
+        .control_data = control_data,
+        .queries = &slots,
+        .responses_per_hostname = &host_credits,
+        .results = .empty,
+        .ptr_results = .empty,
+        .responses_received = 0,
+    };
+    var servers: [2]ServerQueryData = .{ server0, server0 };
+    control_data.queries_data = servers[0..];
+
+    // ANCOUNT=2: two valid A records (TTL=120 and TTL=30).
+    const pkt = [_]u8{
+        0x24, 0x68, 0x81, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'a',  0x00, 0x00, 0x01, 0x00, 0x01, // question
+        // RR 1: valid A 127.0.0.1 (TTL=120)
+        0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x78, 0x00, 0x04, 127,  0,
+        0,    1,
+        // RR 2: valid A 127.0.0.2 (TTL=30)
+           0xC0, 0x0C, 0x00, 0x01, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x1E, 0x00, 0x04,
+        127,  0,    0,    2,
+    };
+    @memcpy(servers[0].recv_buf[0..pkt.len], &pkt);
+
+    var cb_data: CallbackManager.CallbackData = .{ .user_data = &servers[0] };
+    cb_data.set_io(@intCast(pkt.len), .SUCCESS);
+    try process_dns_response(&cb_data);
+
+    try std.testing.expectEqual(@as(usize, 2), servers[0].results.items.len);
+    try std.testing.expectEqual(@as(u32, 30), servers[0].min_ttl);
+    try std.testing.expectEqual(@as(u16, 1), host_credits[0]);
+    try std.testing.expect(slots[0].answered);
+    try std.testing.expect(servers[0].finished);
+    try std.testing.expect(control_data.resolved);
 }

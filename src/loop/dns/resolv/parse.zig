@@ -30,12 +30,19 @@ pub fn skip_name(data: []const u8, initial_offset: usize) ?usize {
     return null;
 }
 
-pub fn parse_individual_dns_result(full_data: []const u8, initial_offset: usize, result: *utils.Address, ptr_name: *?[]u8, ttl: *u32, allocator: std.mem.Allocator) ?usize {
+pub fn parse_individual_dns_result(
+    full_data: []const u8,
+    initial_offset: usize,
+    result: *utils.Address,
+    ptr_name: *?[]u8,
+    ttl: *u32,
+    allocator: std.mem.Allocator,
+) error{ MalformedDnsResponse, OutOfMemory }!usize {
     result.* = .{ .any = .{ .family = 0, .data = @splat(0) } };
     ptr_name.* = null;
-    var offset = skip_name(full_data, initial_offset) orelse return null;
+    var offset = skip_name(full_data, initial_offset) orelse return error.MalformedDnsResponse;
 
-    if ((offset + 10) > full_data.len) return null;
+    if ((offset + 10) > full_data.len) return error.MalformedDnsResponse;
 
     const r_type = std.mem.readInt(u16, full_data[offset .. offset + 2][0..2], .big);
     const r_class = std.mem.readInt(u16, full_data[offset + 2 .. offset + 4][0..2], .big);
@@ -44,26 +51,34 @@ pub fn parse_individual_dns_result(full_data: []const u8, initial_offset: usize,
     offset += 10;
 
     const next_rr_offset = offset + @as(usize, @intCast(r_data_len));
-    if (next_rr_offset > full_data.len) return null;
+    if (next_rr_offset > full_data.len) return error.MalformedDnsResponse;
 
     if (r_class == 1) { // IN class
         switch (r_type) {
             1 => { // A
-                if (offset + 4 > full_data.len) return null;
+                // BUG-499: enforce exact RFC 1035 RDLENGTH so a truncated or
+                // oversized A RR cannot read past its own RDATA boundary into
+                // the following record.
+                if (r_data_len != 4) return error.MalformedDnsResponse;
                 var addr: [4]u8 = undefined;
                 @memcpy(&addr, full_data[offset..(offset + 4)]);
                 result.* = utils.Address.initIp4(addr, 0);
                 ttl.* = r_ttl;
             },
             28 => { // AAAA
-                if (offset + 16 > full_data.len) return null;
+                if (r_data_len != 16) return error.MalformedDnsResponse;
                 var addr: [16]u8 = undefined;
                 @memcpy(&addr, full_data[offset..(offset + 16)]);
                 result.* = utils.Address.initIp6(addr, 0, 0, 0);
                 ttl.* = r_ttl;
             },
             12 => { // PTR
-                ptr_name.* = Parsers.parse_name(full_data, offset, allocator) catch null;
+                // BUG-499: validate that the PTR wire name fits exactly inside
+                // RDATA and propagate parse_name failures (MalformedDnsResponse
+                // and OutOfMemory) instead of swallowing them with `catch null`.
+                const ptr_end = skip_name(full_data[0..next_rr_offset], offset) orelse return error.MalformedDnsResponse;
+                if (ptr_end != next_rr_offset) return error.MalformedDnsResponse;
+                ptr_name.* = try Parsers.parse_name(full_data, offset, allocator);
                 ttl.* = r_ttl;
             },
             else => return next_rr_offset,
@@ -73,7 +88,21 @@ pub fn parse_individual_dns_result(full_data: []const u8, initial_offset: usize,
     return next_rr_offset;
 }
 
-pub fn build_query(id: u16, payload: []u8, question: QuestionType, hostname: []const u8) usize {
+pub fn build_query(
+    id: u16,
+    payload: []u8,
+    question: QuestionType,
+    hostname: []const u8,
+) error{ InvalidHostname, BufferTooSmall }!usize {
+    // 12-byte header + at least 1-byte root terminator + 4-byte QTYPE/QCLASS.
+    if (payload.len < 12 + 1 + 4) return error.BufferTooSmall;
+    // Allow a single optional trailing dot for FQDN notation.
+    const trimmed = if (hostname.len > 0 and hostname[hostname.len - 1] == '.')
+        hostname[0 .. hostname.len - 1]
+    else
+        hostname;
+    if (trimmed.len == 0 or trimmed.len > 255) return error.InvalidHostname;
+
     std.mem.writeInt(u16, payload[0..2], id, .big);
     std.mem.writeInt(u16, payload[2..4], 0x0100, .big);
     std.mem.writeInt(u16, payload[4..6], 1, .big);
@@ -82,9 +111,14 @@ pub fn build_query(id: u16, payload: []u8, question: QuestionType, hostname: []c
     std.mem.writeInt(u16, payload[10..12], 0, .big);
 
     var offset: usize = 12;
-    var labels_iter = std.mem.tokenizeScalar(u8, hostname, '.');
+    var labels_iter = std.mem.splitScalar(u8, trimmed, '.');
 
     while (labels_iter.next()) |label| {
+        // BUG-499: defense-in-depth RFC 1035 label-length (1..63), wire QNAME
+        // length (<=255), and destination buffer bounds checks.
+        if (label.len == 0 or label.len > 63) return error.InvalidHostname;
+        if ((offset - 12) + 1 + label.len + 1 > 255) return error.InvalidHostname;
+        if (offset + 1 + label.len + 1 + 4 > payload.len) return error.BufferTooSmall;
         payload[offset] = @intCast(label.len);
         offset += 1;
         @memcpy(payload[offset .. offset + label.len], label);
@@ -162,17 +196,17 @@ pub fn build_queries(
 
         if (question_type) |qt| {
             queries[slot_idx].id = query_id;
-            queries[slot_idx].len = @intCast(build_query(query_id, &queries[slot_idx].buf, qt, hostname));
+            queries[slot_idx].len = @intCast(try build_query(query_id, &queries[slot_idx].buf, qt, hostname));
             slot_idx += 1;
         } else {
             queries[slot_idx].id = query_id;
-            queries[slot_idx].len = @intCast(build_query(query_id, &queries[slot_idx].buf, .ipv4, hostname));
+            queries[slot_idx].len = @intCast(try build_query(query_id, &queries[slot_idx].buf, .ipv4, hostname));
             slot_idx += 1;
 
             if (ipv6_supported) {
                 const query_id2 = id_buf[slot_idx];
                 queries[slot_idx].id = query_id2;
-                queries[slot_idx].len = @intCast(build_query(query_id2, &queries[slot_idx].buf, .ipv6, hostname));
+                queries[slot_idx].len = @intCast(try build_query(query_id2, &queries[slot_idx].buf, .ipv6, hostname));
                 slot_idx += 1;
             }
         }
@@ -265,7 +299,7 @@ test "parse_individual_dns_result: A record" {
     var ptr_name: ?[]u8 = null;
     var ttl: u32 = 0;
 
-    const next_offset = parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator).?;
+    const next_offset = try parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 16), next_offset);
     try std.testing.expect(ptr_name == null);
     try std.testing.expectEqual(@as(u32, 300), ttl);
@@ -278,7 +312,7 @@ test "parse_individual_dns_result: AAAA record" {
     var ptr_name: ?[]u8 = null;
     var ttl: u32 = 0;
 
-    const next_offset = parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator).?;
+    const next_offset = try parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 28), next_offset);
     try std.testing.expect(ptr_name == null);
     try std.testing.expectEqual(std.posix.AF.INET6, res.any.family);
@@ -313,7 +347,10 @@ test "parse_individual_dns_result: truncated record" {
     var ptr_name: ?[]u8 = null;
     var ttl: u32 = 0;
 
-    try std.testing.expectEqual(@as(?usize, null), parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator));
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
 }
 
 test "parse_individual_dns_result: skip non-IN class" {
@@ -322,7 +359,7 @@ test "parse_individual_dns_result: skip non-IN class" {
     var ptr_name: ?[]u8 = null;
     var ttl: u32 = 0;
 
-    const next_offset = parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator).?;
+    const next_offset = try parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 16), next_offset);
     try std.testing.expect(ptr_name == null);
 }
@@ -334,14 +371,81 @@ test "parse_individual_dns_result: ignore CNAME" {
     var ptr_name: ?[]u8 = null;
     var ttl: u32 = 0;
 
-    const next_offset = parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator).?;
+    const next_offset = try parse_individual_dns_result(data, 0, &res, &ptr_name, &ttl, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 14), next_offset);
     try std.testing.expect(ptr_name == null);
 }
 
+test "BUG-499: parse_individual_dns_result rejects bad A/AAAA RDLENGTH and malformed/OOM PTR" {
+    var res: utils.Address = undefined;
+    var ptr_name: ?[]u8 = null;
+    var ttl: u32 = 999;
+
+    // A record with RDLENGTH=2 followed by trailing bytes of another RR.
+    const bad_a = "\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x02\x7F\x00\x00\x01\xAA\xBB";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(bad_a, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+    try std.testing.expectEqual(@as(u32, 999), ttl);
+
+    // A record with oversized RDLENGTH=5.
+    const big_a = "\xC0\x0C\x00\x01\x00\x01\x00\x00\x00\x3C\x00\x05\x7F\x00\x00\x01\x00";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(big_a, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+
+    // AAAA record with RDLENGTH=8 followed by extra packet bytes.
+    const bad_aaaa = "\xC0\x0C\x00\x1C\x00\x01\x00\x00\x00\x3C\x00\x08" ++
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(bad_aaaa, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+
+    // PTR record with out-of-range compression pointer (\xC0\xFF).
+    const bad_ptr_jump = "\xC0\x0C\x00\x0C\x00\x01\x00\x00\x00\x3C\x00\x02\xC0\xFF";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(bad_ptr_jump, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+    try std.testing.expect(ptr_name == null);
+    try std.testing.expectEqual(@as(u32, 999), ttl);
+
+    // PTR record whose label overflows RDLENGTH into trailing packet bytes.
+    const bad_ptr_trunc = "\xC0\x0C\x00\x0C\x00\x01\x00\x00\x00\x3C\x00\x03\x05hello\x00";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(bad_ptr_trunc, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+
+    // PTR record with trailing garbage bytes inside RDATA.
+    const bad_ptr_trailing = "\xC0\x0C\x00\x0C\x00\x01\x00\x00\x00\x3C\x00\x06\x03foo\x00\x99";
+    try std.testing.expectError(
+        error.MalformedDnsResponse,
+        parse_individual_dns_result(bad_ptr_trailing, 0, &res, &ptr_name, &ttl, std.testing.allocator),
+    );
+
+    // Valid PTR record succeeds and propagates OutOfMemory on allocator failure.
+    const valid_ptr = "\xC0\x0C\x00\x0C\x00\x01\x00\x00\x00\x3C\x00\x09\x03foo\x03bar\x00";
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parse_individual_dns_result(valid_ptr, 0, &res, &ptr_name, &ttl, failing.allocator()),
+    );
+    try std.testing.expect(ptr_name == null);
+
+    const next_offset = try parse_individual_dns_result(valid_ptr, 0, &res, &ptr_name, &ttl, std.testing.allocator);
+    defer if (ptr_name) |p| std.testing.allocator.free(p);
+    try std.testing.expectEqual(valid_ptr.len, next_offset);
+    try std.testing.expectEqualStrings("foo.bar", ptr_name.?);
+    try std.testing.expectEqual(@as(u32, 60), ttl);
+}
+
 test "build_query uses provided transaction ID" {
     var buf: [512]u8 = undefined;
-    const written = build_query(0x1234, buf[0..], .ipv4, "example.com");
+    const written = try build_query(0x1234, buf[0..], .ipv4, "example.com");
     try std.testing.expectEqual(@as(u16, 0x1234), std.mem.readInt(u16, buf[0..2], .big));
     try std.testing.expect(written > 12);
 }
@@ -349,8 +453,8 @@ test "build_query uses provided transaction ID" {
 test "build_query produces different ID for different input" {
     var buf1: [512]u8 = undefined;
     var buf2: [512]u8 = undefined;
-    const w1 = build_query(0xABCD, buf1[0..], .ipv4, "test1.example.com");
-    const w2 = build_query(0x4321, buf2[0..], .ipv4, "test2.example.com");
+    const w1 = try build_query(0xABCD, buf1[0..], .ipv4, "test1.example.com");
+    const w2 = try build_query(0x4321, buf2[0..], .ipv4, "test2.example.com");
     try std.testing.expect(w1 > 0);
     try std.testing.expect(w2 > 0);
     const id1 = std.mem.readInt(u16, buf1[0..2], .big);
@@ -360,7 +464,7 @@ test "build_query produces different ID for different input" {
 
 test "build_query encodes QDCOUNT=1 for ipv4" {
     var buf: [512]u8 = undefined;
-    const written = build_query(0x0042, buf[0..], .ipv4, "example.com");
+    const written = try build_query(0x0042, buf[0..], .ipv4, "example.com");
     // Bytes [4..6] are QDCOUNT in network byte order.
     const qdcount = std.mem.readInt(u16, buf[4..6], .big);
     try std.testing.expectEqual(@as(u16, 1), qdcount);
@@ -372,7 +476,7 @@ test "build_query encodes QDCOUNT=1 for ipv4" {
 
 test "build_query encodes QDCOUNT=1 for ipv6" {
     var buf: [512]u8 = undefined;
-    const written = build_query(0x0043, buf[0..], .ipv6, "example.com");
+    const written = try build_query(0x0043, buf[0..], .ipv6, "example.com");
     const qdcount = std.mem.readInt(u16, buf[4..6], .big);
     try std.testing.expectEqual(@as(u16, 1), qdcount);
     // The query type at the end should be 28 (AAAA).
@@ -381,15 +485,35 @@ test "build_query encodes QDCOUNT=1 for ipv6" {
     try std.testing.expectEqual(@as(u16, 28), qtype);
 }
 
+test "BUG-499: build_query rejects >63-byte labels, empty labels, and undersized buffers" {
+    var buf: [512]u8 = undefined;
+    var label_64: [68]u8 = @splat('a');
+    @memcpy(label_64[64..68], ".com");
+    try std.testing.expectError(error.InvalidHostname, build_query(0x0001, buf[0..], .ipv4, &label_64));
+    try std.testing.expectError(error.InvalidHostname, build_query(0x0001, buf[0..], .ipv4, ""));
+    try std.testing.expectError(error.InvalidHostname, build_query(0x0001, buf[0..], .ipv4, "a..b"));
+    try std.testing.expectError(error.InvalidHostname, build_query(0x0001, buf[0..], .ipv4, ".example.com"));
+
+    // 63-byte label and trailing-dot FQDN remain valid.
+    var label_63: [68]u8 = @splat('a');
+    @memcpy(label_63[63..68], ".com.");
+    const written = try build_query(0x0002, buf[0..], .ipv4, &label_63);
+    try std.testing.expectEqual(@as(usize, 12 + 1 + 63 + 1 + 3 + 1 + 4), written);
+
+    // Undersized payload buffer rejected cleanly.
+    var tiny: [20]u8 = undefined;
+    try std.testing.expectError(error.BufferTooSmall, build_query(0x0003, tiny[0..], .ipv4, "example.com"));
+}
+
 test "QuerySlot fields are independent — BUG-08 regression" {
     // Each QuerySlot must carry its own ID so per-datagram IDs don't alias.
     var slot_a: QuerySlot = .{};
     var slot_b: QuerySlot = .{};
     const id_a: u16 = 0x1111;
     const id_b: u16 = 0x2222;
-    slot_a.len = @intCast(build_query(id_a, &slot_a.buf, .ipv4, "a.example.com"));
+    slot_a.len = @intCast(try build_query(id_a, &slot_a.buf, .ipv4, "a.example.com"));
     slot_a.id = id_a;
-    slot_b.len = @intCast(build_query(id_b, &slot_b.buf, .ipv6, "b.example.com"));
+    slot_b.len = @intCast(try build_query(id_b, &slot_b.buf, .ipv6, "b.example.com"));
     slot_b.id = id_b;
     // The IDs stored in the slots must differ.
     try std.testing.expect(slot_a.id != slot_b.id);
@@ -409,7 +533,7 @@ test "each QuerySlot is a complete standalone DNS message" {
     for (hostnames) |hn| {
         for (qtypes) |qt| {
             var slot: QuerySlot = .{};
-            const written = build_query(0xBEEF, &slot.buf, qt, hn);
+            const written = try build_query(0xBEEF, &slot.buf, qt, hn);
             slot.len = @intCast(written);
             slot.id = 0xBEEF;
             // Must include at least the 12-byte header + question.
