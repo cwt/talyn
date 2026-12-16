@@ -54,8 +54,14 @@ fn ensure_fd_limit() void {
     // Raise RLIMIT_NOFILE before any types are initialized.
     // pytest collection and IO fixed-file registration both need
     // more than the SSH-default 1024 fds.
+    // BUG-481 / BUG-260: Never lower an already-higher inherited soft limit,
+    // and never ask for more than the hard limit rlim.max.
+    const min_nofile: std.posix.rlim_t = 8256;
     const rlim = std.posix.getrlimit(.NOFILE) catch return;
-    std.posix.setrlimit(.NOFILE, .{ .cur = 8256, .max = rlim.max }) catch |err| std.log.warn("setrlimit failed: {s}", .{@errorName(err)});
+    const target = @min(@max(rlim.cur, min_nofile), rlim.max);
+    if (target > rlim.cur) {
+        std.posix.setrlimit(.NOFILE, .{ .cur = target, .max = rlim.max }) catch |err| std.log.warn("setrlimit failed: {s}", .{@errorName(err)});
+    }
 }
 
 fn initialize_talyn_types() !void {

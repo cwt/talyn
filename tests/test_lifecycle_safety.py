@@ -579,3 +579,68 @@ def test_bug464_endpoint_unix_server_connection_and_datagram_gc_traverse(tmp_pat
         assert proto_ref() is None
     finally:
         peer.close()
+
+
+def test_bug481_import_talyn_never_lowers_rlimit_nofile() -> None:
+    """BUG-481: Importing talyn must never lower an inherited soft
+    RLIMIT_NOFILE above 8256, must still raise a low soft limit up to
+    min(8256, hard), and must not emit a warning when hard < 8256."""
+    import subprocess
+
+    # Case 1: High inherited soft limit must not be shrunk to 8256.
+    script_high = (
+        "import resource\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "if hard >= 16384:\n"
+        "    resource.setrlimit(resource.RLIMIT_NOFILE, (16384, hard))\n"
+        "    import talyn  # noqa: F401\n"
+        "    new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "    assert new_soft >= 16384, f'soft limit lowered: {new_soft}'\n"
+        "    assert new_hard == hard\n"
+    )
+    proc_high = subprocess.run(
+        [sys.executable, "-c", script_high],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_high.returncode == 0, f"stderr={proc_high.stderr!r}"
+    assert proc_high.stderr == "", f"unexpected stderr={proc_high.stderr!r}"
+
+    # Case 2: Low inherited soft limit (1024) with hard >= 8256 raises to >= 8256.
+    script_low = (
+        "import resource\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "if hard >= 8256:\n"
+        "    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))\n"
+        "    import talyn  # noqa: F401\n"
+        "    new_soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "    assert new_soft >= 8256, f'soft limit not raised: {new_soft}'\n"
+    )
+    proc_low = subprocess.run(
+        [sys.executable, "-c", script_low],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_low.returncode == 0, f"stderr={proc_low.stderr!r}"
+    assert proc_low.stderr == "", f"unexpected stderr={proc_low.stderr!r}"
+
+    # Case 3: Hard limit below 8256 clamps cleanly to hard with no warning.
+    script_clamped = (
+        "import resource\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "if hard >= 4096:\n"
+        "    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 4096))\n"
+        "    import talyn  # noqa: F401\n"
+        "    new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "    assert (new_soft, new_hard) == (4096, 4096), f'got {(new_soft, new_hard)}'\n"
+    )
+    proc_clamped = subprocess.run(
+        [sys.executable, "-c", script_clamped],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_clamped.returncode == 0, f"stderr={proc_clamped.stderr!r}"
+    assert proc_clamped.stderr == "", f"unexpected stderr={proc_clamped.stderr!r}"
