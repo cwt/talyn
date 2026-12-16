@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 448 |
-| Open | 35 |
+| Fixed | 449 |
+| Open | 34 |
 | False Positive | 15 |
 | **Total** | **498** |
 
@@ -502,7 +502,7 @@ Sorted by bug number. See individual bug files for details.
 | [464](464.md) | Residual BUG-385 GC traversal gaps in async IO callback state structs | Medium-High | Open |
 | [465](465.md) | `z_create_socket_connection` leaks creation data on pre-errdefer errors | High | Fixed |
 | [466](466.md) | Stream BufferedProtocol empty `get_buffer` panics on null buf unwrap | High | Fixed |
-| [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Open |
+| [467](467.md) | TLS client handshake waiter hangs when peer closes before handshake | High | Fixed |
 | [468](468.md) | `_SSLTransportWrapper.write` bypasses pending plaintext write buffer | High | Open |
 | [469](469.md) | Fatal SSL write errors never close transport or notify protocol | High | Open |
 | [470](470.md) | `connect_accepted_socket` with ssl performs client-side TLS handshake | High | Open |

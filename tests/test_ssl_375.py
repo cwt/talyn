@@ -275,3 +275,99 @@ async def test_bug375_handshake_cancel_closes_raw_transport():
     await asyncio.sleep(0)
     assert cancelled, "the cancelled handshake task must raise CancelledError"
     await _assert_raw_closed(served_protocols)
+
+
+@pytest.mark.asyncio
+async def test_bug467_tcp_peer_closes_before_tls_handshake_does_not_hang():
+    """BUG-467: when a peer accepts TCP and immediately closes before TLS
+    handshake completes, create_connection(..., ssl=ctx) with
+    ssl_handshake_timeout=None must fail promptly and never call
+    eof_received/connection_lost before connection_made."""
+
+    class ImmediateCloseServer(asyncio.Protocol):
+        def connection_made(self, transport):
+            transport.close()
+
+    events = []
+
+    class RecordingClient(asyncio.Protocol):
+        def connection_made(self, transport):
+            events.append("connection_made")
+
+        def eof_received(self):
+            events.append("eof_received")
+            return True
+
+        def connection_lost(self, exc):
+            events.append(("connection_lost", exc))
+
+    loop = asyncio.get_running_loop()
+    server = await loop.create_server(ImmediateCloseServer, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()[:2]
+    try:
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        with pytest.raises(OSError):
+            await asyncio.wait_for(
+                loop.create_connection(
+                    RecordingClient,
+                    host,
+                    port,
+                    ssl=client_ctx,
+                    ssl_handshake_timeout=None,
+                ),
+                timeout=2.0,
+            )
+        await asyncio.sleep(0.05)
+        assert events == []
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_bug467_unix_peer_closes_before_tls_handshake_does_not_hang(tmp_path):
+    """BUG-467: same early peer-close behavior for create_unix_connection."""
+
+    class ImmediateCloseServer(asyncio.Protocol):
+        def connection_made(self, transport):
+            transport.close()
+
+    events = []
+
+    class RecordingClient(asyncio.Protocol):
+        def connection_made(self, transport):
+            events.append("connection_made")
+
+        def eof_received(self):
+            events.append("eof_received")
+            return True
+
+        def connection_lost(self, exc):
+            events.append(("connection_lost", exc))
+
+    sock_path = str(tmp_path / "early_close.sock")
+    loop = asyncio.get_running_loop()
+    server = await loop.create_unix_server(ImmediateCloseServer, sock_path)
+    try:
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+
+        with pytest.raises(OSError):
+            await asyncio.wait_for(
+                loop.create_unix_connection(
+                    RecordingClient,
+                    sock_path,
+                    ssl=client_ctx,
+                    ssl_handshake_timeout=None,
+                ),
+                timeout=2.0,
+            )
+        await asyncio.sleep(0.05)
+        assert events == []
+    finally:
+        server.close()
+        await server.wait_closed()

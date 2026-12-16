@@ -712,6 +712,10 @@ class Loop(_Loop):
 
             def connection_lost(self, e):
                 self._running = False
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    if self._wrapper._shutdown_timeout_handle is not None:
+                        self._wrapper._shutdown_timeout_handle.cancel()
+                        self._wrapper._shutdown_timeout_handle = None
                 try:
                     self._ap.connection_lost(e)
                 except Exception:
@@ -722,6 +726,12 @@ class Loop(_Loop):
                     waiter.set_exception(e or ConnectionResetError())
 
             def eof_received(self):
+                if not self._hs:
+                    if not waiter.done():
+                        waiter.set_exception(
+                            ConnectionResetError("TLS handshake failed")
+                        )
+                    return False
                 try:
                     return self._ap.eof_received()
                 except Exception:
@@ -896,11 +906,15 @@ class Loop(_Loop):
                 self._outgoing = outgoing
                 self._ap = app_protocol
                 self._ssl_writing_paused = False
+                self._app_connected = False
+                self._connection_lost_called = False
 
             def get_buffer(self, n):
                 return self._view[:n]
 
             def buffer_updated(self, n):
+                if self._incoming is None:
+                    return
                 self._incoming.write(self._buf[:n])
                 if hasattr(self, "_wrapper") and self._wrapper._closing:
                     self._wrapper._start_shutdown()
@@ -922,10 +936,21 @@ class Loop(_Loop):
                 self._h()
 
             def connection_lost(self, e):
-                try:
-                    self._ap.connection_lost(e)
-                except Exception:
-                    logger.exception("Unhandled exception in event loop callback")
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    if self._wrapper._shutdown_timeout_handle is not None:
+                        self._wrapper._shutdown_timeout_handle.cancel()
+                        self._wrapper._shutdown_timeout_handle = None
+                if not waiter.done():
+                    exc = e() if isinstance(e, type) else e
+                    waiter.set_exception(
+                        exc or ConnectionResetError("TLS handshake failed")
+                    )
+                if self._app_connected and not self._connection_lost_called:
+                    self._connection_lost_called = True
+                    try:
+                        self._ap.connection_lost(e)
+                    except Exception:
+                        logger.exception("Unhandled exception in event loop callback")
                 # Release references that would keep the SSLContext
                 # alive after the connection is fully closed (so the
                 # caller can drop the only remaining strong reference
@@ -935,6 +960,14 @@ class Loop(_Loop):
                 self._outgoing = None
 
             def eof_received(self):
+                if not self._hs:
+                    if not waiter.done():
+                        waiter.set_exception(
+                            ConnectionResetError("TLS handshake failed")
+                        )
+                    return False
+                if not self._app_connected:
+                    return False
                 try:
                     return self._ap.eof_received()
                 except Exception:
@@ -978,6 +1011,7 @@ class Loop(_Loop):
                     if not waiter.done():
                         waiter.set_result(None)
                     self._f()
+                    self._app_connected = True
                     app_protocol.connection_made(self._wrapper)
 
             def _r(self):
@@ -1405,11 +1439,15 @@ class Loop(_Loop):
                 self._outgoing = outgoing
                 self._ap = app_protocol
                 self._ssl_writing_paused = False
+                self._app_connected = False
+                self._connection_lost_called = False
 
             def get_buffer(self, n):
                 return self._view[:n]
 
             def buffer_updated(self, n):
+                if self._incoming is None:
+                    return
                 self._incoming.write(self._buf[:n])
                 if hasattr(self, "_wrapper") and self._wrapper._closing:
                     self._wrapper._start_shutdown()
@@ -1431,10 +1469,21 @@ class Loop(_Loop):
                 self._h()
 
             def connection_lost(self, e):
-                try:
-                    self._ap.connection_lost(e)
-                except Exception:
-                    logger.exception("Unhandled exception in event loop callback")
+                if hasattr(self, "_wrapper") and self._wrapper is not None:
+                    if self._wrapper._shutdown_timeout_handle is not None:
+                        self._wrapper._shutdown_timeout_handle.cancel()
+                        self._wrapper._shutdown_timeout_handle = None
+                if not waiter.done():
+                    exc = e() if isinstance(e, type) else e
+                    waiter.set_exception(
+                        exc or ConnectionResetError("TLS handshake failed")
+                    )
+                if self._app_connected and not self._connection_lost_called:
+                    self._connection_lost_called = True
+                    try:
+                        self._ap.connection_lost(e)
+                    except Exception:
+                        logger.exception("Unhandled exception in event loop callback")
                 # Release references that would keep the SSLContext
                 # alive after the connection is fully closed (so the
                 # caller can drop the only remaining strong reference
@@ -1444,6 +1493,14 @@ class Loop(_Loop):
                 self._outgoing = None
 
             def eof_received(self):
+                if not self._hs:
+                    if not waiter.done():
+                        waiter.set_exception(
+                            ConnectionResetError("TLS handshake failed")
+                        )
+                    return False
+                if not self._app_connected:
+                    return False
                 try:
                     return self._ap.eof_received()
                 except Exception:
@@ -1489,6 +1546,7 @@ class Loop(_Loop):
                     if not waiter.done():
                         waiter.set_result(None)
                     self._f()
+                    self._app_connected = True
                     app_protocol.connection_made(self._wrapper)
 
             def _r(self):
