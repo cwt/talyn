@@ -279,11 +279,13 @@ inline fn z_loop_create_unix_server(self: *LoopObject, args: []?PyObject, knames
         py_backlog_obj,
     ) orelse return error.PythonError;
     owns_fd = false;
-    errdefer python_c.py_decref(server);
+    // BUG-491: Release our local reference to `server` via a single `defer`
+    // so every exit path (normal return, start_serving error, and secondary
+    // set_future_exception / future_fast_set_result errors) decrefs once.
+    defer python_c.py_decref(server);
 
     if (do_start_serving) {
         StreamServer.start_serving(@ptrCast(server)) catch |err| {
-            python_c.py_decref(server);
             try set_future_exception(err, fut);
             return fut;
         };
@@ -291,7 +293,6 @@ inline fn z_loop_create_unix_server(self: *LoopObject, args: []?PyObject, knames
 
     const future_data = utils.get_data_ptr(Future, fut);
     try Future.Python.Result.future_fast_set_result(future_data, server);
-    python_c.py_decref(server);
     return fut;
 }
 

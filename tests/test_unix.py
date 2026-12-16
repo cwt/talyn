@@ -240,3 +240,40 @@ def test_create_unix_server_error_cleans_up_fd_once() -> None:
 
     talyn.run(main())
 
+
+def test_bug491_create_unix_server_no_double_decref_on_secondary_error(tmp_path) -> None:
+    """BUG-491: If start_serving fails AND set_future_exception also fails
+    (e.g. reentrant backlog.__index__ attaches a done callback to the pending
+    future and closes the loop), server must be decref'd exactly once."""
+    import gc
+    from talyn import talyn_zig
+
+    path = str(tmp_path / "bug491.sock")
+    loop = talyn.Loop()
+    existing_futs = {
+        id(o) for o in gc.get_objects() if isinstance(o, talyn_zig.Future)
+    }
+
+    def noop(_f) -> None:
+        pass
+
+    class ReentrantBacklog:
+        def __index__(self) -> int:
+            for obj in gc.get_objects():
+                if isinstance(obj, talyn_zig.Future) and id(obj) not in existing_futs:
+                    if obj.get_loop() is loop:
+                        obj.add_done_callback(noop)
+            loop.close()
+            return 16
+
+    try:
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            talyn_zig.Loop.create_unix_server(
+                loop, EchoProtocol, path, backlog=ReentrantBacklog()
+            )
+    finally:
+        if not loop.is_closed():
+            loop.close()
+        if os.path.exists(path):
+            os.unlink(path)
+
