@@ -206,47 +206,19 @@ inline fn z_loop_create_server(self: *LoopObject, args: []?PyObject, knames: ?Py
         // i32 narrowing panicked on out-of-range values.
         const family_i32: i32 = try utils.checkedNarrow(i32, family, "invalid address family\x00");
         const addr: utils.Address = switch (family_i32) {
-            std.posix.AF.INET => blk: {
+            std.posix.AF.INET, std.posix.AF.INET6 => blk: {
+                // BUG-497: Delegate to the canonical Address.fromPyAddr parser
+                // instead of duplicating IPv4/IPv6 parsing (which accepted
+                // leading zeros, truncated at embedded NULs, and ignored IPv6
+                // flowinfo/scope_id). Reject non-tuple py_addr up front since
+                // fromPyAddr interprets plain strings as AF_UNIX.
                 if (python_c.PyTuple_Check(py_addr) == 0) return error.InvalidAddress;
-                const py_ip = python_c.PyTuple_GetItem(py_addr, 0) orelse return error.PythonError;
-                const py_port_item = python_c.PyTuple_GetItem(py_addr, 1) orelse return error.PythonError;
-                const port_val = python_c.PyLong_AsInt(py_port_item);
-                if (port_val == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
-                // BUG-361: negative/huge ports panicked the u16 narrowing.
-                if (port_val < 0 or port_val > 65535) return error.InvalidAddress;
-
-                var ip_bytes: [4]u8 = undefined;
-                const ip_str = python_c.PyUnicode_AsUTF8AndSize(py_ip, null) orelse return error.PythonError;
-                var ip_parts = std.mem.splitSequence(u8, ip_str[0..std.mem.len(ip_str)], ".");
-                var i: usize = 0;
-                var malformed = false;
-                while (ip_parts.next()) |part| : (i += 1) {
-                    if (i >= 4) {
-                        malformed = true; // more than 4 octets
-                        break;
-                    }
-                    ip_bytes[i] = std.fmt.parseInt(u8, part, 10) catch {
-                        malformed = true;
-                        break;
-                    };
-                }
-                // BUG-318: fewer than 4 dot-separated parts used to leave
-                // the tail of ip_bytes holding uninitialized stack bytes,
-                // binding the server to a non-deterministic address.
-                if (malformed or i != 4) return error.InvalidAddress;
-                break :blk utils.Address.initIp4(ip_bytes, @intCast(port_val));
-            },
-            std.posix.AF.INET6 => blk: {
-                if (python_c.PyTuple_Check(py_addr) == 0) return error.InvalidAddress;
-                const py_ip = python_c.PyTuple_GetItem(py_addr, 0) orelse return error.PythonError;
-                const py_port_item = python_c.PyTuple_GetItem(py_addr, 1) orelse return error.PythonError;
-                const port_val = python_c.PyLong_AsInt(py_port_item);
-                if (port_val == -1 and python_c.PyErr_Occurred() != null) return error.PythonError;
-                // BUG-361: negative/huge ports panicked the u16 narrowing.
-                if (port_val < 0 or port_val > 65535) return error.InvalidAddress;
-
-                const ip_str = python_c.PyUnicode_AsUTF8AndSize(py_ip, null) orelse return error.PythonError;
-                break :blk try utils.Address.parseIp6(ip_str[0..std.mem.len(ip_str)], @intCast(port_val));
+                const parsed = utils.Address.fromPyAddr(py_addr, family_i32) catch |err| switch (err) {
+                    error.InvalidIPAddressFormat, error.InvalidCharacter => return error.InvalidAddress,
+                    else => return err,
+                };
+                if (parsed.any.family != family_i32) return error.InvalidAddress;
+                break :blk parsed;
             },
             else => return error.UnsupportedAddressFamily,
         };

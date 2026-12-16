@@ -205,3 +205,49 @@ def test_bug476_create_server_sock_cancelled_or_failed_does_not_leak_dup_fd() ->
     assert after_fds - baseline_fds <= 2, (
         f"Leaked fds from create_server(sock=...): baseline={baseline_fds}, after={after_fds}"
     )
+
+
+def test_bug497_create_server_sock_uses_strict_address_parser() -> None:
+    """BUG-497: create_server(..., sock=...) must use canonical Address.fromPyAddr
+    so leading zeros, +/_ tokens, embedded NULs, non-tuple addresses, and family
+    mismatches are rejected consistently."""
+    import socket
+
+    class FakeSock:
+        def __init__(self, fd: int, family: int, addr) -> None:
+            self._fd = fd
+            self.family = family
+            self._addr = addr
+
+        def fileno(self) -> int:
+            return self._fd
+
+        def getsockname(self):
+            return self._addr
+
+    def make_proto() -> asyncio.Protocol:
+        return asyncio.Protocol()
+
+    real = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    real.bind(("127.0.0.1", 0))
+    real.listen(4)
+    real.setblocking(False)
+    fd = real.fileno()
+    loop = talyn.Loop()
+    try:
+        bad_cases = [
+            (socket.AF_INET, ("010.0.0.1", 8080)),
+            (socket.AF_INET, ("+10.0.0.1", 8080)),
+            (socket.AF_INET, ("1_0.0.0.1", 8080)),
+            (socket.AF_INET, ("127.0.0.1\x00junk", 8080)),
+            (socket.AF_INET, "/tmp/not_a_tuple"),
+            (socket.AF_INET, ("::1", 8080)),
+            (socket.AF_INET6, ("::1\x00junk", 8080, 0, 0)),
+        ]
+        for fam, bad_addr in bad_cases:
+            fake = FakeSock(fd, fam, bad_addr)
+            with pytest.raises((ValueError, OSError, RuntimeError)):
+                loop.run_until_complete(loop.create_server(make_proto, sock=fake))
+    finally:
+        loop.close()
+        real.close()
