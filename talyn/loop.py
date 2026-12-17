@@ -2354,10 +2354,25 @@ class Loop(_Loop):
                                 except BaseException:
                                     rc = None
                             if rc is None:
-                                rc = -1
-                            for waiter in exit_waiters:
-                                if not waiter.done():
-                                    waiter.set_result(rc)
+                                # BUG-503: never fabricate a returncode. If a
+                                # real exit status was not collected (e.g.
+                                # cancelled watcher / non-reaped fallback),
+                                # surface the connection exception or a clear
+                                # RuntimeError to pending waiters instead.
+                                wait_exc = (
+                                    exc
+                                    if isinstance(exc, BaseException)
+                                    else RuntimeError(
+                                        "subprocess returncode unavailable"
+                                    )
+                                )
+                                for waiter in exit_waiters:
+                                    if not waiter.done():
+                                        waiter.set_exception(wait_exc)
+                            else:
+                                for waiter in exit_waiters:
+                                    if not waiter.done():
+                                        waiter.set_result(rc)
 
                 return _ProtocolWrapper()
 

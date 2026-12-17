@@ -363,6 +363,40 @@ def test_bug472_subprocess_transport_is_closing_and_close_notifies_waiters() -> 
     talyn.run(main())
 
 
+def test_bug503_cancelled_pidfd_callback_notifies_connection_lost() -> None:
+    """BUG-503: a cancelled pidfd watcher (loop close while child still runs)
+    must still deliver connection_lost once instead of silently closing the
+    pidfd."""
+    import os
+    import signal
+    from talyn import Loop
+
+    loop = Loop()
+    transport = None
+    pid = None
+    try:
+        transport, protocol = loop.run_until_complete(
+            loop.subprocess_exec(SubprocessProtocolStub, "/usr/bin/sleep", "5")
+        )
+        pid = transport.get_pid()
+        assert not protocol.closed.done()
+        loop.close()
+        assert protocol.closed.done()
+        assert protocol.closed.result() is None
+    finally:
+        if not loop.is_closed():
+            loop.close()
+        if transport is not None and pid is not None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                transport._popen.wait(timeout=2.0)
+            except Exception:
+                pass
+
+
 def test_bug482_read_pipe_pause_reading_close_and_oserror() -> None:
     """BUG-482: _ReadPipeTransport must stay paused across reads, close its
     underlying Popen file on close(), and propagate OSError (not None) to

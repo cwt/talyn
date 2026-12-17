@@ -244,6 +244,12 @@ fn subprocess_close(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c
             if (instance.pidfd_task_id > 0) {
                 instance.pidfd_task_id = 0;
             }
+            if (instance.returncode == null) {
+                if (reap_child_sync(instance.pid, instance.pidfd)) |rc| {
+                    finish_pidfd_exit(instance, rc);
+                    return python_c.get_py_none();
+                }
+            }
             close_pidfd(instance);
             dispatch_subprocess_connection_lost_once(instance, null);
         }
@@ -434,6 +440,49 @@ fn rearm_pidfd_watcher(transport: *SubprocessTransportObject) !void {
     });
 }
 
+fn reap_child_sync(pid: std.posix.pid_t, pidfd: std.posix.fd_t) ?i32 {
+    var siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
+    while (true) {
+        const r = if (pidfd >= 0)
+            std.os.linux.waitid(.PIDFD, pidfd, &siginfo, std.os.linux.W.EXITED, null)
+        else if (pid > 0)
+            std.os.linux.waitid(.PID, pid, &siginfo, std.os.linux.W.EXITED, null)
+        else
+            return null;
+        if (r == 0) return classify_subprocess_siginfo(&siginfo);
+        const errno: u32 = @truncate(~r + 1);
+        if (errno == @intFromEnum(std.os.linux.E.INTR)) continue;
+        return null;
+    }
+}
+
+fn finish_cancelled_pidfd(transport: *SubprocessTransportObject) void {
+    // BUG-503: A cancelled/CANCELED watcher must still settle the transport
+    // and notify its protocol exactly once. If the child already exited,
+    // collect its real status; otherwise mark closed and report connection
+    // loss without fabricating a returncode.
+    if (transport.pidfd >= 0) {
+        var siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
+        const r = std.os.linux.waitid(.PIDFD, transport.pidfd, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOHANG, null);
+        if (r == 0) {
+            if (classify_subprocess_siginfo(&siginfo)) |rc| {
+                finish_pidfd_exit(transport, rc);
+                return;
+            }
+        }
+    }
+    if (!transport.closed) {
+        transport.closed = true;
+        dispatch_subprocess_connection_lost_once(transport, null);
+    } else {
+        dispatch_subprocess_connection_lost_once(transport, null);
+    }
+    close_pidfd(transport);
+    const old_popen = transport.popen;
+    transport.popen = null;
+    python_c.py_xdecref(old_popen);
+}
+
 fn finish_pidfd_exit(transport: *SubprocessTransportObject, rc: i32) void {
     // BUG-474 / BUG-502: Check PyLong_FromLong allocation failure BEFORE
     // dispatching any Python callbacks so we never enter callbacks with
@@ -476,11 +525,9 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     transport.pidfd_task_id = 0;
 
     if (data.cancelled()) {
-        // BUG-366: close the pidfd before dropping the transport
-        // reference — nothing after the callback/cleanup can close it
-        // (dealloc used to not), so a cancelled watcher (loop close while
-        // the subprocess is still running) leaked the descriptor forever.
-        close_pidfd(transport);
+        // BUG-366 / BUG-503: close the pidfd before dropping the transport
+        // reference and settle the protocol via connection_lost once.
+        finish_cancelled_pidfd(transport);
         success = true;
         return;
     }
@@ -489,7 +536,7 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
     const io_uring_err = data.io_uring_err();
     if (io_uring_err != .SUCCESS) {
         if (io_uring_err == .CANCELED) {
-            close_pidfd(transport);
+            finish_cancelled_pidfd(transport);
             success = true;
             return;
         }
@@ -618,6 +665,26 @@ pub fn new_with_pid(protocol: PyObject, loop: *LoopObject, pid: std.posix.pid_t)
     self.connection_lost_notified = false;
 
     return self;
+}
+
+test "BUG-503 reap_child_sync reaps a killed child and returns real signal status" {
+    const fork_rc = std.os.linux.fork();
+    if (utils.getSyscallErrno(fork_rc) != .SUCCESS) return error.SkipZigTest;
+    if (fork_rc == 0) {
+        var ts = std.os.linux.timespec{ .sec = 30, .nsec = 0 };
+        _ = std.os.linux.nanosleep(&ts, null);
+        std.os.linux.exit(0);
+    }
+    const child_pid: std.posix.pid_t = @intCast(fork_rc);
+    defer {
+        _ = std.os.linux.kill(child_pid, std.os.linux.SIG.KILL);
+        var reap_siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
+        _ = std.os.linux.waitid(.PID, child_pid, &reap_siginfo, std.os.linux.W.EXITED, null);
+    }
+
+    _ = std.os.linux.kill(child_pid, std.os.linux.SIG.KILL);
+    const rc = reap_child_sync(child_pid, -1);
+    try std.testing.expectEqual(@as(?i32, -9), rc);
 }
 
 test "BUG-474 classify_subprocess_siginfo handles WNOHANG no-state-change and exit codes" {
