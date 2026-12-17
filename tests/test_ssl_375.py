@@ -422,6 +422,57 @@ def test_bug468_get_write_buffer_size_includes_plaintext_and_outgoing_bio():
     assert wrapper.get_write_buffer_size() == 5 + 10 + 7
 
 
+def test_bug506_ssl_handshake_timeout_default_and_exception_type():
+    """BUG-506: _SSLProtocol defaults None handshake_timeout to 60s (used by
+    all five TLS paths) and timeout failure raises ConnectionAbortedError."""
+    from talyn.loop import _SSLProtocol
+
+    default_proto = _SSLProtocol(
+        None,
+        ssl,
+        sslobj=object(),
+        incoming=None,
+        outgoing=None,
+        handshake_timeout=None,
+    )
+    assert default_proto._handshake_timeout == 60.0
+
+    class DummyWaiter:
+        def __init__(self):
+            self.done_flag = False
+            self.exc = None
+
+        def done(self):
+            return self.done_flag
+
+        def set_exception(self, exc):
+            self.exc = exc
+            self.done_flag = True
+
+    class DummyRaw:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    waiter = DummyWaiter()
+    raw = DummyRaw()
+    proto = _SSLProtocol(
+        None,
+        ssl,
+        sslobj=object(),
+        incoming=None,
+        outgoing=None,
+        waiter=waiter,
+        handshake_timeout=0.1,
+    )
+    proto._raw_t = raw
+    proto._on_handshake_timeout()
+    assert isinstance(waiter.exc, ConnectionAbortedError)
+    assert raw.closed is True
+
+
 def test_bug505_write_eof_waits_for_buffered_plaintext_and_outgoing_ciphertext():
     """BUG-505: write_eof() must not send raw EOF while plaintext or ciphertext
     is still buffered; defer until flush/outgoing are empty."""

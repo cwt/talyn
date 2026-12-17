@@ -396,7 +396,11 @@ class _SSLProtocol(asyncio.BufferedProtocol):
         self._protocol_factory = protocol_factory
         self._waiter = waiter
         self._wrapper_holder = wrapper_holder
-        self._handshake_timeout = handshake_timeout
+        # BUG-506: CPython's SSLProtocol treats None as the 60s default across
+        # all TLS paths; applying it centrally keeps every caller consistent.
+        self._handshake_timeout = (
+            60.0 if handshake_timeout is None else handshake_timeout
+        )
         self._shutdown_timeout = shutdown_timeout
         self._call_app_connection_made = call_app_connection_made
         self._handshake_timeout_handle = None
@@ -1082,9 +1086,6 @@ class Loop(_Loop):
 
         waiter = self.create_future()
         wrapper_holder: list[Any] = [None]
-        handshake_timeout = (
-            ssl_handshake_timeout if ssl_handshake_timeout is not None else 60.0
-        )
 
         ssl_protocol = _SSLProtocol(
             self,
@@ -1095,7 +1096,7 @@ class Loop(_Loop):
             outgoing=outgoing,
             waiter=waiter,
             wrapper_holder=wrapper_holder,
-            handshake_timeout=handshake_timeout,
+            handshake_timeout=ssl_handshake_timeout,
             shutdown_timeout=ssl_shutdown_timeout,
             call_app_connection_made=False,
         )
@@ -1481,9 +1482,6 @@ class Loop(_Loop):
         waiter = self.create_future()
         app_protocol = protocol_factory()
         wrapper_holder: list[Any] = [None]
-        handshake_timeout = (
-            ssl_handshake_timeout if ssl_handshake_timeout is not None else 60.0
-        )
         ssl_protocol = _SSLProtocol(
             self,
             ssl_module,
@@ -1493,7 +1491,7 @@ class Loop(_Loop):
             outgoing=outgoing,
             waiter=waiter,
             wrapper_holder=wrapper_holder,
-            handshake_timeout=handshake_timeout,
+            handshake_timeout=ssl_handshake_timeout,
             shutdown_timeout=ssl_shutdown_timeout,
             call_app_connection_made=True,
         )
