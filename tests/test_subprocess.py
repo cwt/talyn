@@ -750,6 +750,37 @@ def test_bug473_stream_protocol_no_duplicate_pipe_transports_and_unified_cache()
     talyn.run(main())
 
 
+def test_bug507_plain_subprocess_protocol_with_stdin_attr_gets_pipe_defaults() -> None:
+    """BUG-507: stream-protocol classification must use the same type check in
+    defaults selection and connection_made; a plain SubprocessProtocol with a
+    stdin attribute still gets PIPE defaults for stdout/stderr."""
+    import sys
+
+    class PlainWithStdinAttr(SubprocessProtocolStub):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stdin = "application metadata"
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        transport, protocol = await loop.subprocess_exec(
+            PlainWithStdinAttr,
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('out'); sys.stdout.flush(); "
+            "sys.stderr.write('err'); sys.stderr.flush()",
+        )
+        try:
+            assert transport.get_pipe_transport(1) is not None
+            assert transport.get_pipe_transport(2) is not None
+            await asyncio.wait_for(protocol.exited, timeout=3.0)
+            await asyncio.wait_for(protocol.closed, timeout=3.0)
+        finally:
+            transport.close()
+
+    talyn.run(main())
+
+
 def test_bug496_pipe_bridges_single_connection_lost_and_pause_writing() -> None:
     """BUG-496: When connect_read_pipe/connect_write_pipe are mocked or
     implemented, _ReadBridge must not double-deliver pipe_connection_lost on
@@ -765,9 +796,12 @@ def test_bug496_pipe_bridges_single_connection_lost_and_pause_writing() -> None:
         captured_write: list[asyncio.BaseProtocol] = []
         events: list[tuple] = []
 
-        class FakeStreamProto(asyncio.SubprocessProtocol):
+        class FakeStreamProto(asyncio.subprocess.SubprocessStreamProtocol):
             def __init__(self) -> None:
                 self.stdin = object()
+
+            def connection_made(self, transport):
+                self._transport = transport
 
             def pipe_data_received(self, fd, data):
                 events.append(("data", fd, data))

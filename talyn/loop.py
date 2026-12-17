@@ -331,6 +331,10 @@ class _SSLTransportWrapper:
         self._raw_t.set_protocol(protocol)
 
 
+def _is_subprocess_stream_protocol(protocol: Any) -> bool:
+    return isinstance(protocol, asyncio.subprocess.SubprocessStreamProtocol)
+
+
 def _validate_ssl_timeouts(
     ssl_handshake_timeout: float | None,
     ssl_shutdown_timeout: float | None,
@@ -1665,7 +1669,7 @@ class Loop(_Loop):
             )
         orig_cm = user_protocol.connection_made
         orig_cl = getattr(user_protocol, "connection_lost", None)
-        _is_stream_protocol = hasattr(user_protocol, "stdin")
+        _is_stream_protocol = _is_subprocess_stream_protocol(user_protocol)
         if _is_stream_protocol:
             stdin_arg = subprocess.DEVNULL if stdin is None else stdin
             stdout_arg = subprocess.DEVNULL if stdout is None else stdout
@@ -2328,9 +2332,7 @@ class Loop(_Loop):
                         # transports through the single unified cache so plain
                         # SubprocessProtocol receives pipe events without ever
                         # creating duplicate transports or leaking watchers.
-                        is_stream_proto = isinstance(
-                            self._proto, asyncio.subprocess.SubprocessStreamProtocol
-                        )
+                        is_stream_proto = _is_subprocess_stream_protocol(self._proto)
                         if (
                             not is_stream_proto
                             and not wrapper.is_closing()

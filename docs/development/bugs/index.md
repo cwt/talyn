@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 489 |
-| Open | 4 |
+| Fixed | 490 |
+| Open | 3 |
 | False Positive | 15 |
 | **Total** | **508** |
 
@@ -542,6 +542,6 @@ Sorted by bug number. See individual bug files for details.
 | [504](504.md) | Remaining PyArg_ParseTuple/PyArg_ParseTupleAndKeywords sites test < 0 instead of == 0 | High | Fixed |
 | [505](505.md) | _SSLTransportWrapper.write_eof sends raw EOF while TLS plaintext or ciphertext remains buffered | High | Fixed |
 | [506](506.md) | SSL handshake timeout defaults inconsistent across five paths; TimeoutError to ConnectionAbortedError change undocumented | Medium | Fixed |
-| [507](507.md) | subprocess_exec still classifies stream protocol with hasattr(protocol, "stdin") | Low | Open |
+| [507](507.md) | subprocess_exec still classifies stream protocol with hasattr(protocol, "stdin") | Low | Fixed |
 | [508](508.md) | connect_accepted_socket leaks sock on SSL timeout/context validation and protocol_factory failures | Medium | Fixed |
 | [509](509.md) | Parked-runner regression gate lacks active user IO/timer shape | Low | Open |
