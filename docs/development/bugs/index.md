@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 485 |
-| Open | 8 |
+| Fixed | 486 |
+| Open | 7 |
 | False Positive | 15 |
 | **Total** | **508** |
 
@@ -537,7 +537,7 @@ Sorted by bug number. See individual bug files for details.
 | [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Fixed |
 | [500](500.md) | Subprocess stdin flush clears in-flight chunk before blocking write, racing drain() and write_eof() | High | Fixed |
 | [501](501.md) | Runner signal check discards already-harvested CQEs before fetch_completed_tasks | High | Fixed |
-| [502](502.md) | pidfd exit OOM strands subprocess transport without exit/connection_lost and risks killing a reused PID | Medium-High | Open |
+| [502](502.md) | pidfd exit OOM strands subprocess transport without exit/connection_lost and risks killing a reused PID | Medium-High | Fixed |
 | [503](503.md) | Subprocess pidfd cancellation drops connection_lost and close fallback fabricates returncode -1 without reaping | Medium | Open |
 | [504](504.md) | Remaining PyArg_ParseTuple/PyArg_ParseTupleAndKeywords sites test < 0 instead of == 0 | High | Fixed |
 | [505](505.md) | _SSLTransportWrapper.write_eof sends raw EOF while TLS plaintext or ciphertext remains buffered | High | Fixed |

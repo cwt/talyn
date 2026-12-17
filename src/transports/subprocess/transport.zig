@@ -245,7 +245,7 @@ fn subprocess_close(self: ?*SubprocessTransportObject, _: ?PyObject) callconv(.c
                 instance.pidfd_task_id = 0;
             }
             close_pidfd(instance);
-            dispatch_subprocess_connection_lost_once(instance);
+            dispatch_subprocess_connection_lost_once(instance, null);
         }
     }
     return python_c.get_py_none();
@@ -323,14 +323,15 @@ fn cleanup_pidfd(ptr: ?*anyopaque) void {
     python_c.py_decref(@ptrCast(transport));
 }
 
-fn dispatch_subprocess_connection_lost_once(transport: *SubprocessTransportObject) void {
+fn dispatch_subprocess_connection_lost_once(transport: *SubprocessTransportObject, exception: ?PyObject) void {
     if (transport.connection_lost_notified) return;
     transport.connection_lost_notified = true;
     if (transport.protocol) |proto| {
         const cl = python_c.PyObject_GetAttrString(proto, "connection_lost\x00");
         if (cl) |v| {
             defer python_c.py_decref(v);
-            const r2 = python_c.PyObject_CallOneArg(v, python_c.get_py_none_without_incref());
+            const arg: PyObject = exception orelse python_c.get_py_none_without_incref();
+            const r2 = python_c.PyObject_CallOneArg(v, arg);
             if (r2) |rv| {
                 python_c.py_decref(rv);
             } else {
@@ -358,7 +359,7 @@ fn dispatch_subprocess_connection_lost_once(transport: *SubprocessTransportObjec
     }
 }
 
-fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) void {
+fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject, exception: ?PyObject) void {
     if (transport.protocol) |proto| {
         const pe = python_c.PyObject_GetAttrString(proto, "process_exited\x00");
         if (pe) |v| {
@@ -389,7 +390,7 @@ fn dispatch_subprocess_exit_callbacks(transport: *SubprocessTransportObject) voi
             python_c.PyErr_Clear();
         }
     }
-    dispatch_subprocess_connection_lost_once(transport);
+    dispatch_subprocess_connection_lost_once(transport, exception);
 }
 
 /// BUG-474: Interpret a waitid(P_PIDFD, ..., WEXITED|WNOHANG) siginfo_t.
@@ -433,15 +434,30 @@ fn rearm_pidfd_watcher(transport: *SubprocessTransportObject) !void {
     });
 }
 
-fn finish_pidfd_exit(transport: *SubprocessTransportObject, rc: i32) !void {
-    // BUG-474: Check PyLong_FromLong allocation failure BEFORE dispatching any
-    // Python callbacks so we never enter callbacks with MemoryError pending.
-    const py_rc = python_c.PyLong_FromLong(rc) orelse return error.PythonError;
+fn finish_pidfd_exit(transport: *SubprocessTransportObject, rc: i32) void {
+    // BUG-474 / BUG-502: Check PyLong_FromLong allocation failure BEFORE
+    // dispatching any Python callbacks so we never enter callbacks with
+    // MemoryError pending. On OOM, still complete teardown/notification with
+    // the captured exception and mark the transport closed so a later close()
+    // cannot act on the already-reaped PID.
+    const py_rc = python_c.PyLong_FromLong(rc) orelse {
+        const py_exc = python_c.PyErr_GetRaisedException();
+        defer python_c.py_xdecref(py_exc);
+        std.log.warn("finish_pidfd_exit: failed to allocate returncode; completing teardown with exception", .{});
+        transport.closed = true;
+        transport.pid = -1;
+        dispatch_subprocess_exit_callbacks(transport, py_exc);
+        close_pidfd(transport);
+        const old_popen = transport.popen;
+        transport.popen = null;
+        python_c.py_xdecref(old_popen);
+        return;
+    };
     const old_rc = transport.returncode;
     transport.returncode = py_rc;
     python_c.py_xdecref(old_rc);
 
-    dispatch_subprocess_exit_callbacks(transport);
+    dispatch_subprocess_exit_callbacks(transport, null);
     close_pidfd(transport);
     const old_popen = transport.popen;
     transport.popen = null;
@@ -487,13 +503,13 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
         } else {
             std.log.warn("pidfd_exit_callback: poll failed with {s}", .{@tagName(io_uring_err)});
         }
-        try finish_pidfd_exit(transport, -1);
+        finish_pidfd_exit(transport, -1);
         success = true;
         return;
     }
 
     if (transport.pidfd < 0) {
-        try finish_pidfd_exit(transport, -1);
+        finish_pidfd_exit(transport, -1);
         success = true;
         return;
     }
@@ -527,7 +543,7 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
             // through to read siginfo.code. EINTR is already handled above.
             std.log.warn("pidfd_exit_callback: waitid failed with {s}", .{@tagName(err)});
         }
-        try finish_pidfd_exit(transport, -1);
+        finish_pidfd_exit(transport, -1);
         success = true;
         return;
     }
@@ -541,13 +557,13 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
             return;
         } else |rearm_err| {
             std.log.warn("pidfd_exit_callback: re-arm after WNOHANG no-state-change failed: {s}", .{@errorName(rearm_err)});
-            try finish_pidfd_exit(transport, -1);
+            finish_pidfd_exit(transport, -1);
             success = true;
             return;
         }
     };
 
-    try finish_pidfd_exit(transport, rc);
+    finish_pidfd_exit(transport, rc);
     success = true;
 }
 
