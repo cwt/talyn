@@ -432,6 +432,7 @@ fn poll_blocking_events(self: *Loop, mutex: *lock.Mutex, wait: bool, ready_queue
     const should_wait = wait;
 
     var nevents: u32 = undefined;
+    var signal_pending = false;
     while (true) {
         if (should_wait and ready_queue.is_empty()) {
             @atomicStore(u8, &self.io.ring_blocked, 1, .release);
@@ -530,9 +531,15 @@ fn poll_blocking_events(self: *Loop, mutex: *lock.Mutex, wait: bool, ready_queue
             }
 
             // Check for pending Python signals (e.g., KeyboardInterrupt
-            // from Ctrl-C) before looking at CQEs.
-            if (python_c.PyErr_CheckSignals() < 0) return error.PythonError;
-            if (python_c.PyErr_Occurred() != null) return error.PythonError;
+            // from Ctrl-C). BUG-501: do not return before consuming CQEs that
+            // copy_cqes already harvested from the ring; fetch the current
+            // batch below and propagate the signal error only after the batch
+            // is accounted for.
+            signal_pending = python_c.PyErr_CheckSignals() < 0;
+            if (!signal_pending) {
+                signal_pending = python_c.PyErr_Occurred() != null;
+            }
+            if (signal_pending and nevents == 0) return error.PythonError;
 
             if (park_err) |err| return err;
         } else {
@@ -546,12 +553,19 @@ fn poll_blocking_events(self: *Loop, mutex: *lock.Mutex, wait: bool, ready_queue
     while (nevents > 0) {
         try fetch_completed_tasks(self, blocking_ready_tasks[0..nevents], ready_queue);
 
+        // If a Python signal is pending, consume only the already-harvested
+        // batch without copying further CQEs while the exception is set; any
+        // remaining completions stay safely in the kernel CQ ring.
+        if (signal_pending) break;
+
         if (nevents == blocking_ready_tasks.len) {
             nevents = try copy_cqes_eintr_safe(&self.io.ring, blocking_ready_tasks);
         } else {
             break;
         }
     }
+
+    if (signal_pending) return error.PythonError;
 }
 
 fn copy_cqes_eintr_safe(ring: *std.os.linux.IoUring, cqes: []std.os.linux.io_uring_cqe) !u32 {

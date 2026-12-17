@@ -1,3 +1,10 @@
+import os
+import signal
+import threading
+import time
+
+import pytest
+
 from talyn import Loop, Runner
 
 
@@ -98,3 +105,55 @@ def test_bug458_over_1024_ready_cqes_none_dropped() -> None:
 
     with Runner() as runner:
         runner.run(main())
+
+
+def test_bug501_pending_signal_preserves_harvested_cqes() -> None:
+    """BUG-501: PyErr_CheckSignals() < 0 must not drop CQEs already copied from
+    the ring before fetch_completed_tasks runs; catching KeyboardInterrupt and
+    re-entering the loop must still deliver the harvested completion."""
+    loop = Loop()
+    rfd, wfd = os.pipe()
+    os.set_blocking(rfd, False)
+    delivered: list[bytes] = []
+
+    def on_readable() -> None:
+        data = os.read(rfd, 128)
+        delivered.append(data)
+        loop.remove_reader(rfd)
+        loop.stop()
+
+    def raising_handler(_signum, _frame):
+        raise KeyboardInterrupt
+
+    old_handler = signal.signal(signal.SIGUSR1, raising_handler)
+    main_tid = threading.get_ident()
+    try:
+        loop.add_reader(rfd, on_readable)
+
+        def worker() -> None:
+            # Let the loop park on the armed pipe watcher, then interrupt the
+            # main thread with a Python-visible signal before making the pipe
+            # readable so the CQE is harvested while the signal is pending.
+            time.sleep(0.25)
+            signal.pthread_kill(main_tid, signal.SIGUSR1)
+            time.sleep(0.05)
+            os.write(wfd, b"x")
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                loop.run_forever()
+
+            # Re-enter after catching KeyboardInterrupt. If the harvested CQE
+            # was dropped, on_readable never runs; the timer bounds the test.
+            loop.call_later(0.5, loop.stop)
+            loop.run_forever()
+            assert delivered == [b"x"]
+        finally:
+            thread.join(timeout=2.0)
+    finally:
+        signal.signal(signal.SIGUSR1, old_handler)
+        loop.close()
+        os.close(rfd)
+        os.close(wfd)
