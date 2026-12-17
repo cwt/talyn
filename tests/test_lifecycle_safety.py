@@ -709,6 +709,45 @@ def test_bug488_task_init_name_none_and_invalid_args() -> None:
         loop.close()
 
 
+def test_bug504_parse_sites_invalid_args_raise_typeerror() -> None:
+    """BUG-504: all remaining PyArg_ParseTuple/PyArg_ParseTupleAndKeywords
+    sites must detect parse failure (return 0) and raise TypeError instead of
+    proceeding with null/partial outputs."""
+    import talyn
+    from talyn import talyn_zig
+    from talyn.loop import _Loop
+
+    loop = Loop()
+    try:
+        with pytest.raises(TypeError):
+            talyn_zig.Future()
+        with pytest.raises(TypeError):
+            _Loop()
+        with pytest.raises(TypeError):
+            talyn_zig.StreamTransport()
+        with pytest.raises(TypeError):
+            talyn_zig.DatagramTransport()
+
+        async def wait_gate(gate):
+            await gate
+            return 42
+
+        gate = loop.create_future()
+        task = talyn.Task(wait_gate(gate), loop=loop)
+        with pytest.raises(TypeError):
+            task.cancel("msg", "extra")
+        with pytest.raises(TypeError):
+            task.set_name()
+        with pytest.raises(TypeError):
+            task.get_stack(1, 2)
+        with pytest.raises(TypeError):
+            task.print_stack(1, 2, 3)
+        gate.set_result(None)
+        assert loop.run_until_complete(task) == 42
+    finally:
+        loop.close()
+
+
 def test_bug489_timer_handle_reinit_rejected_keeps_timer_cancellable() -> None:
     """BUG-489: Re-initializing an already initialized or armed TimerHandle must
     raise RuntimeError without clobbering state/when or leaving the underlying

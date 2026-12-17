@@ -114,7 +114,7 @@ inline fn z_future_init(self: *PythonFutureObject, args: ?PyObject, kwargs: ?PyO
 
     var py_loop: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "O\x00", @ptrCast(&kwlist), &py_loop) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "O\x00", @ptrCast(&kwlist), &py_loop) == 0) {
         return error.PythonError;
     }
 

@@ -208,7 +208,7 @@ inline fn z_loop_init(self: *LoopObject, args: ?PyObject, kwargs: ?PyObject) !c_
     var ready_tasks_queue_capacity: u64 = 0;
     var exception_handler: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "KO\x00", @ptrCast(&kwlist), &ready_tasks_queue_capacity, &exception_handler) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "KO\x00", @ptrCast(&kwlist), &ready_tasks_queue_capacity, &exception_handler) == 0) {
         return error.PythonError;
     }
 

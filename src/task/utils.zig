@@ -59,7 +59,7 @@ pub fn task_set_name(self: ?*Task.PythonTaskObject, args: ?PyObject) callconv(.c
     const instance = self.?;
 
     var name: ?PyObject = null;
-    if (python_c.PyArg_ParseTuple(args, "O\x00", &name) < 0) {
+    if (python_c.PyArg_ParseTuple(args, "O\x00", &name) == 0) {
         return null;
     }
 
@@ -78,7 +78,7 @@ pub fn task_get_stack(self: ?*Task.PythonTaskObject, args: ?PyObject, kwargs: ?P
 
     var limit: ?PyObject = python_c.get_py_none_without_incref();
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|$O\x00", @ptrCast(&kwlist), &limit) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|$O\x00", @ptrCast(&kwlist), &limit) == 0) {
         return null;
     }
 
@@ -106,7 +106,7 @@ pub fn task_print_stack(self: ?*Task.PythonTaskObject, args: ?PyObject, kwargs: 
     var limit: ?PyObject = python_c.get_py_none_without_incref();
     var file: ?PyObject = python_c.get_py_none_without_incref();
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|$OO\x00", @ptrCast(&kwlist), &limit, &file) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|$OO\x00", @ptrCast(&kwlist), &limit, &file) == 0) {
         return null;
     }
 

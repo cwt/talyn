@@ -78,7 +78,7 @@ pub fn task_cancel(self: ?*PythonTaskObject, args: ?PyObject, kwargs: ?PyObject)
 
     var cancel_msg_py_object: ?PyObject = null;
 
-    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:msg\x00", @ptrCast(&kwlist), &cancel_msg_py_object) < 0) {
+    if (python_c.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:msg\x00", @ptrCast(&kwlist), &cancel_msg_py_object) == 0) {
         return null;
     }
 
