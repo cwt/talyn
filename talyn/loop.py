@@ -1170,59 +1170,67 @@ class Loop(_Loop):
     ) -> tuple[asyncio.Transport, asyncio.BaseProtocol]:
         import ssl as ssl_module
 
-        _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
-        sslcontext = ssl
+        def close_sock_on_failure() -> None:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    logger.exception("SSL setup: failed to close socket")
 
-        if server_side:
-            if not isinstance(sslcontext, ssl_module.SSLContext):
-                raise TypeError(
-                    f"ssl is expected to be an instance of ssl.SSLContext or None, "
-                    f"got {sslcontext!r}"
-                )
-            sni = None
-        else:
-            if sslcontext is True:
-                sslcontext = ssl_module.create_default_context()
-                if host:
-                    sslcontext.check_hostname = True
-                    sslcontext.verify_mode = ssl_module.CERT_REQUIRED
-            elif not isinstance(sslcontext, ssl_module.SSLContext):
-                raise TypeError(
-                    f"ssl is expected to be an instance of ssl.SSLContext, bool, or None, "
-                    f"got {sslcontext!r}"
-                )
-            sni = server_hostname or host
-
-        incoming = ssl_module.MemoryBIO()
-        outgoing = ssl_module.MemoryBIO()
         try:
+            _validate_ssl_timeouts(ssl_handshake_timeout, ssl_shutdown_timeout)
+            sslcontext = ssl
+
+            if server_side:
+                if not isinstance(sslcontext, ssl_module.SSLContext):
+                    raise TypeError(
+                        f"ssl is expected to be an instance of ssl.SSLContext or None, "
+                        f"got {sslcontext!r}"
+                    )
+                sni = None
+            else:
+                if sslcontext is True:
+                    sslcontext = ssl_module.create_default_context()
+                    if host:
+                        sslcontext.check_hostname = True
+                        sslcontext.verify_mode = ssl_module.CERT_REQUIRED
+                elif not isinstance(sslcontext, ssl_module.SSLContext):
+                    raise TypeError(
+                        f"ssl is expected to be an instance of ssl.SSLContext, bool, or None, "
+                        f"got {sslcontext!r}"
+                    )
+                sni = server_hostname or host
+
+            incoming = ssl_module.MemoryBIO()
+            outgoing = ssl_module.MemoryBIO()
             sslobj = sslcontext.wrap_bio(
                 incoming,
                 outgoing,
                 server_side=server_side,
                 server_hostname=sni,
             )
-        except BaseException:
-            if sock is not None:
-                sock.close()
-            raise
 
-        waiter = self.create_future()
-        app_protocol = protocol_factory()
-        wrapper_holder: list[Any] = [None]
-        ssl_protocol = _SSLProtocol(
-            self,
-            ssl_module,
-            app_protocol=app_protocol,
-            sslobj=sslobj,
-            incoming=incoming,
-            outgoing=outgoing,
-            waiter=waiter,
-            wrapper_holder=wrapper_holder,
-            handshake_timeout=ssl_handshake_timeout,
-            shutdown_timeout=ssl_shutdown_timeout,
-            call_app_connection_made=True,
-        )
+            waiter = self.create_future()
+            app_protocol = protocol_factory()
+            wrapper_holder: list[Any] = [None]
+            ssl_protocol = _SSLProtocol(
+                self,
+                ssl_module,
+                app_protocol=app_protocol,
+                sslobj=sslobj,
+                incoming=incoming,
+                outgoing=outgoing,
+                waiter=waiter,
+                wrapper_holder=wrapper_holder,
+                handshake_timeout=ssl_handshake_timeout,
+                shutdown_timeout=ssl_shutdown_timeout,
+                call_app_connection_made=True,
+            )
+        except BaseException:
+            # BUG-508: close the caller's socket on every setup/validation
+            # failure before transport ownership exists, not only wrap_bio.
+            close_sock_on_failure()
+            raise
 
         def make_ssl_protocol():
             return ssl_protocol
@@ -1247,20 +1255,24 @@ class Loop(_Loop):
         if dns_timeout is not None:
             kwargs["dns_timeout"] = dns_timeout
 
-        if sock is not None:
-            transport, _ = await _Loop.create_connection(
-                self,
-                make_ssl_protocol,
-                **kwargs,
-            )
-        else:
-            transport, _ = await _Loop.create_connection(
-                self,
-                make_ssl_protocol,
-                host,
-                port,
-                **kwargs,
-            )
+        try:
+            if sock is not None:
+                transport, _ = await _Loop.create_connection(
+                    self,
+                    make_ssl_protocol,
+                    **kwargs,
+                )
+            else:
+                transport, _ = await _Loop.create_connection(
+                    self,
+                    make_ssl_protocol,
+                    host,
+                    port,
+                    **kwargs,
+                )
+        except BaseException:
+            close_sock_on_failure()
+            raise
 
         try:
             await waiter

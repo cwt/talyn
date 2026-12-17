@@ -928,6 +928,65 @@ def test_bug470_connect_accepted_socket_server_side_tls():
         os.unlink(certf.name)
 
 
+def test_bug508_connect_accepted_socket_closes_sock_on_setup_failures():
+    """BUG-508: accepted sock must be closed on timeout/context validation
+    and protocol_factory failures, not only when wrap_bio raises."""
+    import socket
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+        class Proto(asyncio.Protocol):
+            pass
+
+        # 1. Timeout validation failure.
+        s1, s2 = socket.socketpair()
+        s1.setblocking(False)
+        s2.setblocking(False)
+        try:
+            with pytest.raises(ValueError):
+                await loop.connect_accepted_socket(
+                    Proto, s1, ssl=server_ctx, ssl_handshake_timeout=0
+                )
+            assert s1.fileno() == -1
+        finally:
+            s1.close()
+            s2.close()
+
+        # 2. Invalid SSLContext (ssl=True) validation failure.
+        s3, s4 = socket.socketpair()
+        s3.setblocking(False)
+        s4.setblocking(False)
+        try:
+            with pytest.raises(TypeError):
+                await loop.connect_accepted_socket(Proto, s3, ssl=True)
+            assert s3.fileno() == -1
+        finally:
+            s3.close()
+            s4.close()
+
+        # 3. protocol_factory failure after wrap_bio succeeded.
+        s5, s6 = socket.socketpair()
+        s5.setblocking(False)
+        s6.setblocking(False)
+
+        def raising_factory():
+            raise RuntimeError("factory boom")
+
+        try:
+            with pytest.raises(RuntimeError, match="factory boom"):
+                await loop.connect_accepted_socket(
+                    raising_factory, s5, ssl=server_ctx
+                )
+            assert s5.fileno() == -1
+        finally:
+            s5.close()
+            s6.close()
+
+    talyn.run(run())
+
+
 def test_bug495_unified_ssl_protocol_server_unix_and_start_tls(tmp_path):
     """BUG-495: all five SSL paths share _SSLProtocol — verify Unix SSL server
     graceful shutdown & flow control & post-close reference cleanup, TCP and
