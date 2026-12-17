@@ -11,6 +11,23 @@ timestamp: "2026-12-17T00:00:00Z"
 
 This log tracks modifications to the Talyn Documentation OKF bundle.
 
+## [2026-12-18] — v0.11.6 review recheck: filed BUG-500..509 (residuals and coverage gap)
+
+Rechecked the v0.11.6 review against the current tree with the Zig 0.16.0 skill. Filed 10 Open follow-up bugs from the confirmed/corrected findings (tracker now 508 bugs: 481 Fixed / 15 False Positive / 12 Open):
+
+- **[BUG-500](bugs/500.md) (High)**: BUG-482 residual — `_WritePipeTransport.flush()` clears `_buffer` before blocking `stdin.write()`, so concurrent `drain()` returns early and `write_eof()` closes stdin under the writer thread; reproduced on Python 3.15 with `ValueError: write to closed file` and empty child input.
+- **[BUG-501](bugs/501.md) (High)**: runner `PyErr_CheckSignals() < 0` return at `runner.zig:534-535` discards CQEs already harvested from the ring before `fetch_completed_tasks`, stranding futures/transports and task slots if `KeyboardInterrupt` is caught and the loop rerun.
+- **[BUG-502](bugs/502.md) (Medium-High)**: BUG-474 residual — `finish_pidfd_exit` OOM returns before lifecycle notification; cleanup closes pidfd/decrefs the watcher ref (no ref leak, corrected from review), but transport remains non-closed with `returncode == null` and waiters hang; later `close()` may `SIGKILL` a reaped/reused PID.
+- **[BUG-503](bugs/503.md) (Medium)**: BUG-472 residual — cancelled/CANCELED pidfd callback closes pidfd without `connection_lost`; close fallback dispatches `connection_lost` without reaping, and Python wrapper resolves exit waiters with fabricated `-1` while native returncode stays `None`.
+- **[BUG-504](bugs/504.md) (High)**: seven `PyArg_ParseTupleAndKeywords(...) < 0` sites plus one sibling `PyArg_ParseTuple(...) < 0` site (`task/utils.zig:62`); corrected count, 8 total parse sites.
+- **[BUG-505](bugs/505.md) (High)**: BUG-468 residual — `_SSLTransportWrapper.write_eof()` forwards raw EOF after a single best-effort flush, stranding plaintext/ciphertext behind FIN.
+- **[BUG-506](bugs/506.md) (Medium)**: BUG-495 residual — handshake timeout defaults are 60s on two paths and `None`/no-timeout on three (stdlib defaults all to 60s), and the `TimeoutError` → `ConnectionAbortedError` change is undocumented.
+- **[BUG-507](bugs/507.md) (Low)**: BUG-473 residual — top-level `subprocess_exec` still classifies stream protocol via `hasattr(protocol, "stdin")`, unlike `_ProtocolWrapper.connection_made`'s `isinstance`.
+- **[BUG-508](bugs/508.md) (Medium)**: BUG-470 residual — accepted `sock` is leaked on timeout/context validation and `protocol_factory` failures; only `wrap_bio` failure closes it.
+- **[BUG-509](bugs/509.md) (Low)**: BUG-415 test gap — yield tests already have baseline `reserved_slots > 0` but lack active user IO/timer (wormhole multi-op) park shape.
+
+**Not filed**: BUG-499 DNS-OOM "stalls with no armed timeout" was **not substantiated** — callback errors run `cleanup_server_query_data` → `ServerQueryData.release()`/`ControlData.release()` and dispatch cancelled callbacks, or leave remaining nameservers with linked timeouts. Verified `zig build test` 166/166 on Zig 0.16.0 and 0.17.1 on this host (io_uring enabled here; warning only for buffer registration fallback), lint 0, `zig fmt --check .` clean.
+
 ## [2026-12-17] — v0.11.6 Release: Deep Audit Sweep (BUG-451, BUG-453..499) & SSL Unification
 
 Release bump covering all 55 changesets since `v0.11.5` (`revs 1296–1350`: 48 verified bug fixes spanning critical GC/C-API safety, SSL/TLS unification, subprocess lifecycle, server/connection kwargs conformance, and DNS parser strictness; `BUG-452` confirmed False Positive):

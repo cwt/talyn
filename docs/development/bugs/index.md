@@ -1,8 +1,8 @@
 ---
 type: index
 title: "Bug Tracker — talyn"
-description: "Individual bug entries for talyn, one file per bug. 498 bugs (numbered 1–499) discovered across audit passes."
-timestamp: "2026-12-17T00:00:00Z"
+description: "Individual bug entries for talyn, one file per bug. 508 bugs (numbered 1–509) discovered across audit passes."
+timestamp: "2026-12-18T00:26:26+07:00"
 ---
 
 # Bugs — talyn
@@ -16,22 +16,22 @@ Sorted by bug number. See individual bug files for details.
 | Severity | Count |
 |---|---:|
 | Critical | 69 |
-| High | 164 |
-| Medium-High | 38 |
-| Medium | 98 |
+| High | 168 |
+| Medium-High | 39 |
+| Medium | 101 |
 | Medium-Mid | 11 |
 | Medium-Low | 22 |
-| Low | 96 |
-| **Total** | **498** |
+| Low | 98 |
+| **Total** | **508** |
 
 ## Summary by Status
 
 | Status | Count |
 |---|---:|
 | Fixed | 481 |
-| Open | 2 |
+| Open | 12 |
 | False Positive | 15 |
-| **Total** | **498** |
+| **Total** | **508** |
 
 ## All Bugs
 
@@ -535,4 +535,13 @@ Sorted by bug number. See individual bug files for details.
 | [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Fixed |
 | [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Fixed |
 | [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Fixed |
-
+| [500](500.md) | Subprocess stdin flush clears in-flight chunk before blocking write, racing drain() and write_eof() | High | Open |
+| [501](501.md) | Runner signal check discards already-harvested CQEs before fetch_completed_tasks | High | Open |
+| [502](502.md) | pidfd exit OOM strands subprocess transport without exit/connection_lost and risks killing a reused PID | Medium-High | Open |
+| [503](503.md) | Subprocess pidfd cancellation drops connection_lost and close fallback fabricates returncode -1 without reaping | Medium | Open |
+| [504](504.md) | Remaining PyArg_ParseTuple/PyArg_ParseTupleAndKeywords sites test < 0 instead of == 0 | High | Open |
+| [505](505.md) | _SSLTransportWrapper.write_eof sends raw EOF while TLS plaintext or ciphertext remains buffered | High | Open |
+| [506](506.md) | SSL handshake timeout defaults inconsistent across five paths; TimeoutError to ConnectionAbortedError change undocumented | Medium | Open |
+| [507](507.md) | subprocess_exec still classifies stream protocol with hasattr(protocol, "stdin") | Low | Open |
+| [508](508.md) | connect_accepted_socket leaks sock on SSL timeout/context validation and protocol_factory failures | Medium | Open |
+| [509](509.md) | Parked-runner regression gate lacks active user IO/timer shape | Low | Open |
