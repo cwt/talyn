@@ -1952,6 +1952,8 @@ class Loop(_Loop):
                     self._closed = False
                     self._eof_pending = False
                     self._lost_notified = False
+                    self._flushing = False
+                    self._in_flight = 0
 
                 def set_protocol(self, protocol):
                     self._protocol = protocol
@@ -1964,7 +1966,7 @@ class Loop(_Loop):
 
                 def get_write_buffer_size(self):
                     with self._lock:
-                        return len(self._buffer)
+                        return len(self._buffer) + self._in_flight
 
                 def _notify_connection_lost(self, exc):
                     if self._lost_notified:
@@ -2011,6 +2013,13 @@ class Loop(_Loop):
                     self._closing = True
                     with self._lock:
                         self._buffer.clear()
+                        if self._flushing:
+                            # BUG-500: Do not close stdin while the executor
+                            # flush thread is inside write()/flush(). The
+                            # active flush will observe the pending EOF after
+                            # its in-flight chunk completes.
+                            self._eof_pending = True
+                            return
                         self._eof_pending = False
                     self._close_stdin_and_notify(None)
 
@@ -2018,16 +2027,28 @@ class Loop(_Loop):
                     return True
 
                 def write_eof(self):
-                    # BUG-482: Implement write_eof() matching can_write_eof() == True.
+                    # BUG-482 / BUG-500: Implement write_eof() matching
+                    # can_write_eof() == True, waiting for both buffered data
+                    # and any in-flight flush chunk before closing stdin.
                     if self._closed or self._closing:
                         return
                     self._closing = True
                     with self._lock:
-                        has_data = bool(self._buffer)
-                        if has_data:
-                            self._eof_pending = True
-                    if not has_data:
+                        self._eof_pending = True
+                        pending = (
+                            bool(self._buffer)
+                            or self._in_flight > 0
+                            or self._flushing
+                        )
+                        schedule = not self._flushing
+                    if not pending:
+                        with self._lock:
+                            self._eof_pending = False
                         self._close_stdin_and_notify(None)
+                        return
+                    if not schedule:
+                        # An active flush will pick up _eof_pending when its
+                        # current chunk finishes.
                         return
                     if not self._loop.is_closed():
                         def _flush_and_eof():
@@ -2050,23 +2071,47 @@ class Loop(_Loop):
                         self._buffer.extend(data)
 
                 def flush(self):
-                    # BUG-482: Synchronize snapshot/clear under _lock and loop
-                    # so data appended concurrently while write() blocks is
-                    # never lost.
+                    # BUG-482 / BUG-500: Synchronize snapshot/clear under _lock
+                    # and loop so data appended concurrently while write()
+                    # blocks is never lost. Track the in-flight chunk in
+                    # _in_flight so drain()/write_eof()/get_write_buffer_size()
+                    # never observe an empty buffer while the worker is still
+                    # blocked in the kernel write.
                     with self._flush_lock:
+                        with self._lock:
+                            if self._closed:
+                                return
+                            self._flushing = True
                         should_close = False
-                        while True:
+                        try:
+                            while True:
+                                with self._lock:
+                                    if self._closed:
+                                        should_close = False
+                                        self._flushing = False
+                                        break
+                                    if not self._buffer:
+                                        should_close = self._eof_pending
+                                        self._eof_pending = False
+                                        self._flushing = False
+                                        break
+                                    chunk = bytes(self._buffer)
+                                    self._buffer.clear()
+                                    self._in_flight += len(chunk)
+                                try:
+                                    self._popen.stdin.write(chunk)
+                                    self._popen.stdin.flush()
+                                finally:
+                                    with self._lock:
+                                        self._in_flight -= len(chunk)
+                        except BaseException as exc:
                             with self._lock:
-                                if self._closed:
-                                    return
-                                if not self._buffer:
-                                    should_close = self._eof_pending
-                                    self._eof_pending = False
-                                    break
-                                chunk = bytes(self._buffer)
-                                self._buffer.clear()
-                            self._popen.stdin.write(chunk)
-                            self._popen.stdin.flush()
+                                self._in_flight = 0
+                                self._flushing = False
+                            if self._closing:
+                                self._close_stdin_and_notify(exc)
+                                return
+                            raise
                         if should_close:
                             self._close_stdin_and_notify(None)
 

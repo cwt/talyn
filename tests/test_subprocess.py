@@ -542,6 +542,85 @@ def test_bug482_write_pipe_write_eof_concurrent_flush_and_drain() -> None:
     talyn.run(main())
 
 
+def test_bug500_inflight_flush_blocks_drain_and_defers_write_eof() -> None:
+    """BUG-500: while flush() is blocked in stdin.write(), the in-flight chunk
+    must remain visible to get_write_buffer_size()/drain(), and write_eof()
+    must defer closing stdin until the worker finishes writing."""
+    import sys
+    import threading
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stdout.buffer.flush()",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        write_tr = proc.stdin._transport
+        orig_stdin = write_tr._popen.stdin
+        entered_write = threading.Event()
+        allow_finish = threading.Event()
+
+        class SlowStdinProxy:
+            def __init__(self, real):
+                self._real = real
+                self._first = True
+
+            def write(self, data):
+                if self._first:
+                    self._first = False
+                    entered_write.set()
+                    allow_finish.wait(timeout=3.0)
+                return self._real.write(data)
+
+            def flush(self):
+                return self._real.flush()
+
+            def close(self):
+                return self._real.close()
+
+            @property
+            def closed(self):
+                return self._real.closed
+
+        write_tr._popen.stdin = SlowStdinProxy(orig_stdin)
+        try:
+            write_tr.write(b"CHUNK")
+            drain1 = asyncio.create_task(proc.stdin.drain())
+            while not entered_write.is_set():
+                await asyncio.sleep(0.005)
+            assert write_tr.get_write_buffer_size() == len(b"CHUNK")
+
+            # A second drain must not observe an empty buffer while the first
+            # flush's chunk is still blocked in write().
+            drain2 = asyncio.create_task(proc.stdin.drain())
+            await asyncio.sleep(0.02)
+            assert not drain2.done(), (
+                "drain() returned while the in-flight chunk was still unwritten"
+            )
+
+            # write_eof() must not close stdin under the blocked writer.
+            write_tr.write_eof()
+            assert write_tr._popen.stdin.closed is False
+            assert not drain2.done()
+
+            allow_finish.set()
+            await asyncio.wait_for(asyncio.gather(drain1, drain2), timeout=3.0)
+            await asyncio.wait_for(proc.stdin.wait_closed(), timeout=3.0)
+            out = await asyncio.wait_for(proc.stdout.read(), timeout=3.0)
+            assert out == b"CHUNK"
+            assert await asyncio.wait_for(proc.wait(), timeout=3.0) == 0
+        finally:
+            allow_finish.set()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    talyn.run(main())
+
+
 def test_bug473_stream_protocol_no_duplicate_pipe_transports_and_unified_cache() -> None:
     """BUG-473: SubprocessStreamProtocol with stdin=None must not create
     duplicate pipe transports, and plain SubprocessProtocol must share one

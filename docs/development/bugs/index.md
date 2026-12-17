@@ -28,8 +28,8 @@ Sorted by bug number. See individual bug files for details.
 
 | Status | Count |
 |---|---:|
-| Fixed | 481 |
-| Open | 12 |
+| Fixed | 482 |
+| Open | 11 |
 | False Positive | 15 |
 | **Total** | **508** |
 
@@ -535,7 +535,7 @@ Sorted by bug number. See individual bug files for details.
 | [497](497.md) | `create_server` manual IP parser duplicates Address.fromPyAddr and accepts leading zeros | Low | Fixed |
 | [498](498.md) | Dead/ignored config fields in server and connection creation data | Low | Fixed |
 | [499](499.md) | DNS response parser swallows PTR errors and accepts partial malformed answers | Low | Fixed |
-| [500](500.md) | Subprocess stdin flush clears in-flight chunk before blocking write, racing drain() and write_eof() | High | Open |
+| [500](500.md) | Subprocess stdin flush clears in-flight chunk before blocking write, racing drain() and write_eof() | High | Fixed |
 | [501](501.md) | Runner signal check discards already-harvested CQEs before fetch_completed_tasks | High | Open |
 | [502](502.md) | pidfd exit OOM strands subprocess transport without exit/connection_lost and risks killing a reused PID | Medium-High | Open |
 | [503](503.md) | Subprocess pidfd cancellation drops connection_lost and close fallback fabricates returncode -1 without reaping | Medium | Open |
