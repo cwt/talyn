@@ -4,12 +4,24 @@ title: "Chronological Update Log — Talyn Documentation Bundle"
 description: "Tracks modifications, releases, and architectural changes across the Talyn documentation bundle."
 status: stable
 verified: human-reviewed
-timestamp: "2026-11-13T00:00:00Z"
+timestamp: "2026-12-17T00:00:00Z"
 ---
 
 # Chronological Update Log — Talyn Documentation Bundle
 
 This log tracks modifications to the Talyn Documentation OKF bundle.
+
+## [2026-12-17] — v0.11.6 Release: Deep Audit Sweep (BUG-451, BUG-453..499) & SSL Unification
+
+Release bump covering all 55 changesets since `v0.11.5` (`revs 1296–1350`: 48 verified bug fixes spanning critical GC/C-API safety, SSL/TLS unification, subprocess lifecycle, server/connection kwargs conformance, and DNS parser strictness; `BUG-452` confirmed False Positive):
+
+- **Critical safety & GC (`BUG-453..457`, `BUG-486`)**: Fixed `PyException_SetCause` ownership/type handling, deferred `execute_hooks` unlinking, `StreamServer`/`SubprocessTransport` `tp_new` fd sentinels (`-1`), `create_socket_connection` future pinning across deinit, owned-only `Handle` GC traversal, and reentrant `Future.__init__` callback-slice detachment.
+- **Loop, Tasks, Futures & Handles (`BUG-451`, `BUG-458..462`, `BUG-484`, `BUG-485`, `BUG-487..490`, `BUG-493`, `BUG-494`)**: Removed pre-park CQE batch overwrite, routed hook exceptions and cleared pending exceptions on ring release, finalized tasks on all error/cancel paths, propagated `KeyboardInterrupt`/`SystemExit` from done callbacks, hardened `talyn_module_exec` cleanup and `py_decref_and_set_null` detach-before-decref ordering, fixed `add_done_callback` OOM leaks, `z_task_init` borrowed `None`, `TimerHandle` re-init, `Handle.cancelled()` parity + atomics, loop thread/fork guards + stack-local DNS hostname buffer, and `IO.init` `fixed_file_free` unwind.
+- **SSL/TLS hardening & unification (`BUG-467..470`, `BUG-495`)**: Fixed early-EOF handshake waiter hangs, `_SSLTransportWrapper.write` FIFO ordering/accounting, fatal SSL write teardown, server-side handshake in `connect_accepted_socket`, and consolidated all five duplicated SSL protocol state machines in [talyn/loop.py](../../talyn/loop.py) into `_SSLProtocol(asyncio.BufferedProtocol)`.
+- **Subprocess & pipe transports (`BUG-471..474`, `BUG-482`, `BUG-496`)**: Propagated factory errors before spawn and returned the user protocol directly, added `SubprocessTransport.is_closing()` and full close teardown, unified pipe transport caching, zero-initialized `siginfo_t` + checked syscall/C-API errors in `pidfd_exit_callback`, and fixed pipe lifecycle/flow-control/drain and `_ReadBridge`/`_WriteBridge` defects.
+- **Transports, sockets, servers, GC & DNS (`BUG-463..466`, `BUG-475..481`, `BUG-483`, `BUG-491`, `BUG-492`, `BUG-497..499`)**: Replaced panicking `PseudoSocket` syscalls, added GC traversal across all async IO callback state structs, fixed `create_connection`/`create_server`/`create_unix_server` cleanup, `sock=` dup fd ownership, kwargs enforcement (`family`, `proto`, `local_addr`, `flags`), `start_serving=False` / `serve_forever` lifecycle, canonical `Address.fromPyAddr`, dead native SSL kwargs removal, empty `BufferedProtocol.get_buffer()`, datagram post-close buffer cleanup and `get_extra_info` defaults, `RLIMIT_NOFILE` floor preservation, and strict atomic DNS response parsing + `build_query` bounds checks.
+- **Version bump & documentation refresh**: Bumped version to **`0.11.6`** in [pyproject.toml](../../pyproject.toml), [build.zig.zon](../../build.zig.zon), and [tools/linter/main.zig](../../tools/linter/main.zig) (`v0.11.6-dev`); refreshed [README.md](../../README.md) bug counts (`498` total: `481 Fixed / 15 False Positive / 2 Open`), [bugs/index.md](bugs/index.md), and [development-journey.md](development-journey.md).
+- **Validation**: Full six-interpreter Starburst matrix (`3.13`, `3.13t`, `3.14`, `3.14t`, `3.15`, `3.15t`) + dual Zig toolchains (`0.16.0` & `0.17.1`) green on `rev 1350` (`14 passed, 0 failed` in `8m 31s`, zero warnings/errors; `567 passed, 1 xfailed` on `3.13`/`3.13t`/`3.14`/`3.15`, `566 passed, 1 skipped, 1 xfailed` on `3.14t`/`3.15t`, all stdlib `asyncio` suites green); post-bump `zig fmt --check src/ tools/`, `zig build`, `zig build lint` (`0` violations across `126` Zig and `6` Python files), and `zig build test` (`166/166` passed) verified on both Zig `0.16.0` and `0.17.1`.
 
 ## [2026-11-13] — v0.11.5 Release: Open-Bug Sweep (BUG-416, BUG-418..450) & Python 3.13 Recovery
 
