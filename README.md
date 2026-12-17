@@ -17,7 +17,7 @@ Talyn prioritizes **correctness, complete system safety, and high usability** ov
 ## 🚀 Features
 
 - **Realistic Speed**: Designed to deliver solid and reliable I/O performance on Linux by leveraging `io_uring`'s native kernel-side asynchronous completion queues.
-- **Robust & Crash-Resistant**: Meticulously hardened against circular reference memory leaks, stack alignment faults, signal interrupt deadlocks, use-after-free bugs, and foreign-thread GIL starvation in the runner's idle wait (508 bugs identified across audit passes — 481 fixed, 15 marked false positives, 12 open, including v0.11.6 review follow-ups BUG-500..509, plus standing BUG-414, a measured CPython-side per-task churn high-water tracked by the leak gate, and BUG-417, pending consumer-host revalidation).
+- **Robust & Crash-Resistant**: Meticulously hardened against circular reference memory leaks, stack alignment faults, signal interrupt deadlocks, use-after-free bugs, and foreign-thread GIL starvation in the runner's idle wait (508 bugs identified across audit passes — 491 fixed, 15 marked false positives, 2 open: BUG-414, a measured CPython-side per-task churn high-water tracked by the leak gate, and BUG-417, pending consumer-host revalidation).
 - **Full Asyncio Compatibility**: Passes 100% of standard Python `asyncio`, `subprocess`, `transports`, and connection-lifecycle test suites.
 - **Offline AST Bug Hunter & Linter**: Enforces strict invariant safety rules (preventing memory leaks, discarded syscalls, panics, and UAFs) via a built-in, sub-second Zig and Python AST static analyzer (`zig build lint`).
 - **Open Knowledge Documentation**: Built with comprehensive architectural mandates, lessons learned, and bug tracking under Google Open Knowledge Format (OKF v0.2).
@@ -369,7 +369,7 @@ To honor the project's roots and Enrique's early work:
 
 ## 📖 Project Story & Documentation
 
-- **[Master Documentation Index](docs/index.md)** — Architectural mandates, bug tracker (508 bugs: 481 fixed, 15 false positives, 12 open), and lessons learned under OKF v0.2.
+- **[Master Documentation Index](docs/index.md)** — Architectural mandates, bug tracker (508 bugs: 491 fixed, 15 false positives, 2 open), and lessons learned under OKF v0.2.
 - **[Development Journey](docs/development/development-journey.md)** — The full story: from discovery to challenges, the shift from "ultra-fast" to "realistic fast and stable", and how Talyn was built.
 - **[Why Talyn?](docs/development/talyn-naming.md)** — The personal story and meaning behind the new name.
 

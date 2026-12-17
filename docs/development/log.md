@@ -13,7 +13,7 @@ This log tracks modifications to the Talyn Documentation OKF bundle.
 
 ## [2026-12-18] — v0.11.6 review recheck: filed BUG-500..509 (residuals and coverage gap)
 
-Rechecked the v0.11.6 review against the current tree with the Zig 0.16.0 skill. Filed 10 Open follow-up bugs from the confirmed/corrected findings (tracker now 508 bugs: 481 Fixed / 15 False Positive / 12 Open):
+Rechecked the v0.11.6 review against the current tree with the Zig 0.16.0 skill. Filed 10 follow-up bugs from the confirmed/corrected findings; all ten (BUG-500..509) were subsequently fixed in per-bug commits. Tracker now 508 bugs: 491 Fixed / 15 False Positive / 2 Open (remaining BUG-414, BUG-417):
 
 - **[BUG-500](bugs/500.md) (High)**: BUG-482 residual — `_WritePipeTransport.flush()` clears `_buffer` before blocking `stdin.write()`, so concurrent `drain()` returns early and `write_eof()` closes stdin under the writer thread; reproduced on Python 3.15 with `ValueError: write to closed file` and empty child input.
 - **[BUG-501](bugs/501.md) (High)**: runner `PyErr_CheckSignals() < 0` return at `runner.zig:534-535` discards CQEs already harvested from the ring before `fetch_completed_tasks`, stranding futures/transports and task slots if `KeyboardInterrupt` is caught and the loop rerun.

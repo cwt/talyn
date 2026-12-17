@@ -14,17 +14,23 @@ rewrite landing after rev 1173.
 These tests pin both halves of the fix:
 
 1. ``test_foreign_thread_computes_while_loop_parked`` — while the loop is
-   parked (no callbacks, no reserved slots), a foreign thread's CPU-heavy
-   Python work must complete at solo speed, not lockout speed.
+   parked (no user callbacks; baseline persistent eventfd/signalfd/SIGINT
+   reservations remain), a foreign thread's CPU-heavy Python work must
+   complete at solo speed, not lockout speed.
 2. ``test_call_soon_threadsafe_wakes_parked_loop`` — a foreign thread's
    cross-thread dispatch (which rides the persistent eventfd wake) must be
    executed promptly by the parked loop, well inside the BUG-410 watchdog
    bound (100 ms).
+3. ``test_active_user_io_parked_loop_yields_foreign_thread`` — the BUG-415
+   wormhole shape: armed user timers plus an active fd watcher keep extra
+   in-flight io_uring operations/reserved slots while the loop parks and a
+   foreign thread computes/wakes it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 
@@ -86,8 +92,9 @@ def test_foreign_thread_computes_while_loop_parked() -> None:
 def test_call_soon_threadsafe_wakes_parked_loop() -> None:
     """BUG-415: cross-thread dispatch must wake a parked loop promptly.
 
-    The loop sits fully idle (no callbacks, no native IO in flight) while a
-    foreign thread parks work via call_soon_threadsafe. With the drain-first
+    The loop sits idle with no user callbacks or user IO in flight (only the
+    persistent eventfd/signalfd reads remain) while a foreign thread parks
+    work via call_soon_threadsafe. With the drain-first
     park, the eventfd wake lands as a real CQE and the callback executes in
     microseconds; a watchdog-bound (100 ms) delivery would also be too slow
     for interactive command loops like aiosqlite's.
@@ -153,4 +160,82 @@ def test_parked_loop_consumes_sequential_worker_commands() -> None:
     assert result["took"] < 1.0, (
         f"20 sequential cross-thread dispatches took {result['took']:.3f}s "
         f"while the loop was parked"
+    )
+
+
+def test_active_user_io_parked_loop_yields_foreign_thread() -> None:
+    """BUG-509 / BUG-415: a parked loop with active user timed/native IO
+    (multiple armed timers plus an fd watcher, analogous to wormhole's
+    five-op shape) must still yield the GIL promptly to a foreign CPU thread
+    and wake it via call_soon_threadsafe well inside the watchdog bound."""
+    solo_per_round = 0.0
+    start = time.monotonic()
+    for _ in range(2):
+        sum(range(_COMPUTE_N))
+    solo_per_round = (time.monotonic() - start) / 2
+
+    result: dict[str, float] = {}
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        rfd, wfd = os.pipe()
+        os.set_blocking(rfd, False)
+        done = loop.create_future()
+        active_handles = []
+        watcher_fired = []
+
+        def timer_fire():
+            pass
+
+        def on_readable():
+            watcher_fired.append(True)
+
+        # Keep multiple user-level native operations armed while parked.
+        for _ in range(3):
+            active_handles.append(loop.call_later(30.0, timer_fire))
+        loop.add_reader(rfd, on_readable)
+        try:
+            # Let the timers/watcher get flushed into the ring before parking.
+            await asyncio.sleep(0)
+
+            def worker() -> None:
+                time.sleep(0.25)
+                compute_start = time.monotonic()
+                for _ in range(_COMPUTE_ROUNDS):
+                    sum(range(_COMPUTE_N))
+                result["took"] = time.monotonic() - compute_start
+
+                stamp = time.monotonic()
+
+                def record() -> None:
+                    result["latency"] = time.monotonic() - stamp
+                    if not done.done():
+                        done.set_result(None)
+
+                loop.call_soon_threadsafe(record)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            try:
+                await done
+            finally:
+                thread.join(timeout=5)
+        finally:
+            for handle in active_handles:
+                handle.cancel()
+            loop.remove_reader(rfd)
+            os.close(rfd)
+            os.close(wfd)
+
+        assert watcher_fired == []
+
+    talyn.run(main())
+    budget = solo_per_round * _COMPUTE_ROUNDS * 3 + 1.0
+    assert result["took"] < budget, (
+        f"foreign thread took {result['took']:.3f}s "
+        f"(solo-per-round {solo_per_round:.3f}s) while the loop had active user IO"
+    )
+    assert result["latency"] < 0.05, (
+        f"active-IO parked-loop wake latency "
+        f"{result['latency'] * 1000:.1f} ms exceeds 50 ms"
     )
