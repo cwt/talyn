@@ -52,6 +52,7 @@ class _SSLTransportWrapper:
         # For compatibility with stdlib: transport._ssl_protocol points to the SSL protocol
         self._ssl_protocol = ssp
         self._write_buffer = _WriteBuffer()
+        self._eof_pending = False
 
     def write(self, data):
         if not data or self._closing:
@@ -154,6 +155,7 @@ class _SSLTransportWrapper:
             return
         self._fatal_closed = True
         self._closing = True
+        self._eof_pending = False
         self._write_buffer.clear()
         if self._shutdown_timeout_handle is not None:
             self._shutdown_timeout_handle.cancel()
@@ -240,6 +242,7 @@ class _SSLTransportWrapper:
         self._force_close()
 
     def _force_close(self):
+        self._eof_pending = False
         if self._shutdown_timeout_handle is not None:
             self._shutdown_timeout_handle.cancel()
             self._shutdown_timeout_handle = None
@@ -264,15 +267,35 @@ class _SSLTransportWrapper:
     def can_write_eof(self):
         return self._raw_t.can_write_eof()
 
-    def write_eof(self):
+    def _maybe_finish_write_eof(self):
+        if not self._eof_pending or self._fatal_closed:
+            return
         if self._write_buffer:
             self._flush_write_buffer()
-            if self._ssp is not None:
-                self._ssp._f()
+            if self._write_buffer:
+                return
+        if self._ssp is not None:
+            self._ssp._f()
+            outgoing = getattr(self._ssp, "_outgoing", None)
+            if outgoing is not None and outgoing.pending:
+                return
+        if self._write_buffer:
+            return
+        self._eof_pending = False
         self._raw_t.write_eof()
+
+    def write_eof(self):
+        # BUG-505: flush buffered plaintext/ciphertext first; if SSL or the
+        # raw transport is paused, leave EOF pending and retry from the
+        # protocol resume/read paths instead of sending FIN ahead of data.
+        if self._eof_pending:
+            return
+        self._eof_pending = True
+        self._maybe_finish_write_eof()
 
     def abort(self):
         self._closing = True
+        self._eof_pending = False
         self._write_buffer.clear()
         if self._shutdown_timeout_handle is not None:
             self._shutdown_timeout_handle.cancel()
@@ -524,6 +547,8 @@ class _SSLProtocol(asyncio.BufferedProtocol):
         if self._wrapper is not None:
             self._wrapper._flush_write_buffer()
         self._f()
+        if self._wrapper is not None:
+            self._wrapper._maybe_finish_write_eof()
         if (
             self._wrapper is not None
             and self._wrapper._closing
@@ -603,10 +628,13 @@ class _SSLProtocol(asyncio.BufferedProtocol):
                 logger.exception("Unhandled exception in event loop callback")
         if self._outgoing is not None and self._outgoing.pending:
             self._f()
+        if self._wrapper is not None:
+            self._wrapper._maybe_finish_write_eof()
         if self._write_wants_read and self._wrapper is not None:
             self._write_wants_read = False
             self._wrapper._flush_write_buffer()
             self._f()
+            self._wrapper._maybe_finish_write_eof()
             if self._wrapper._closing and not self._wrapper._write_buffer:
                 self._wrapper._start_shutdown()
         if got_eof:

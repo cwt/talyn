@@ -422,6 +422,77 @@ def test_bug468_get_write_buffer_size_includes_plaintext_and_outgoing_bio():
     assert wrapper.get_write_buffer_size() == 5 + 10 + 7
 
 
+def test_bug505_write_eof_waits_for_buffered_plaintext_and_outgoing_ciphertext():
+    """BUG-505: write_eof() must not send raw EOF while plaintext or ciphertext
+    is still buffered; defer until flush/outgoing are empty."""
+
+    class RecordingRaw:
+        def __init__(self):
+            self.paused = False
+            self.writes = []
+            self.eof_calls = 0
+
+        def write(self, data):
+            if self.paused:
+                raise RuntimeError("Writing operations are paused")
+            self.writes.append(bytes(data))
+
+        def write_eof(self):
+            self.eof_calls += 1
+
+    # 1. Plaintext still buffered due to SSLWantRead: raw EOF must be deferred.
+    ssp = _FakeSSP([ssl.SSLWantReadError(), ssl.SSLWantReadError()])
+    raw = RecordingRaw()
+    wrapper = _SSLTransportWrapper(ssp, raw, ssl)
+    wrapper.write(b"payload")
+    wrapper.write_eof()
+    assert raw.eof_calls == 0
+    assert [bytes(c) for c in wrapper._write_buffer] == [b"payload"]
+
+    # Once the read-side want clears and the buffer flushes, EOF is sent.
+    ssp._write_wants_read = False
+    wrapper._flush_write_buffer()
+    wrapper._maybe_finish_write_eof()
+    assert raw.eof_calls == 1
+    assert [bytes(c) for c in wrapper._write_buffer] == []
+
+    # 2. Ciphertext requeued in outgoing BIO while raw transport is paused:
+    # raw EOF must wait until _f() drains the outgoing BIO.
+    class OutgoingSSP(_FakeSSP):
+        def __init__(self, raw_transport):
+            super().__init__([])
+            self._outgoing = ssl.MemoryBIO()
+            self._raw = raw_transport
+
+        def _f(self):
+            self.flushed += 1
+            data = self._outgoing.read()
+            if not data:
+                return
+            try:
+                self._raw.write(data)
+            except RuntimeError as exc:
+                if "Writing operations are paused" in str(exc):
+                    self._outgoing.write(data)
+                else:
+                    raise
+
+    raw2 = RecordingRaw()
+    raw2.paused = True
+    ssp2 = OutgoingSSP(raw2)
+    wrapper2 = _SSLTransportWrapper(ssp2, raw2, ssl)
+    ssp2._outgoing.write(b"cipher-record")
+    wrapper2.write_eof()
+    assert raw2.eof_calls == 0
+    assert raw2.writes == []
+    assert ssp2._outgoing.pending == len(b"cipher-record")
+
+    raw2.paused = False
+    wrapper2._maybe_finish_write_eof()
+    assert raw2.writes == [b"cipher-record"]
+    assert raw2.eof_calls == 1
+
+
 def test_bug468_resume_writing_flushes_buffer_before_app_callback():
     """BUG-468: SSL protocol resume_writing() must flush _write_buffer BEFORE
     invoking app_protocol.resume_writing() so synchronous writes inside the
