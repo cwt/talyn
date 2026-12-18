@@ -499,6 +499,8 @@ def test_bug505_write_eof_waits_for_buffered_plaintext_and_outgoing_ciphertext()
     wrapper.write_eof()
     assert raw.eof_calls == 0
     assert [bytes(c) for c in wrapper._write_buffer] == [b"payload"]
+    with pytest.raises(RuntimeError, match="after write_eof"):
+        wrapper.write(b"late")
 
     # Once the read-side want clears and the buffer flushes, EOF is sent.
     ssp._write_wants_read = False
@@ -542,6 +544,111 @@ def test_bug505_write_eof_waits_for_buffered_plaintext_and_outgoing_ciphertext()
     wrapper2._maybe_finish_write_eof()
     assert raw2.writes == [b"cipher-record"]
     assert raw2.eof_calls == 1
+
+
+def test_bug505_write_eof_protocol_retry_wiring_and_fatal_flush():
+    """BUG-505 follow-up: write() after write_eof() is rejected, deferred EOF
+    retries through _SSLProtocol.resume_writing()/_r(), and a fatal SSLError
+    during the deferred flush is handled without raising RuntimeError out of
+    resume_writing()."""
+    from talyn.loop import _SSLProtocol
+
+    class RecordingRaw:
+        def __init__(self):
+            self.writes = []
+            self.eof_calls = 0
+            self.closed = False
+
+        def write(self, data):
+            self.writes.append(bytes(data))
+
+        def write_eof(self):
+            self.eof_calls += 1
+
+        def close(self):
+            self.closed = True
+
+    class AppProtocol:
+        def __init__(self):
+            self.resume_calls = 0
+
+        def resume_writing(self):
+            self.resume_calls += 1
+
+    def make_proto(outcomes, raw):
+        proto = _SSLProtocol(
+            None,
+            ssl,
+            sslobj=_FakeSSLObj(outcomes),
+            incoming=None,
+            outgoing=None,
+            handshake_timeout=0.1,
+        )
+        wrapper = _SSLTransportWrapper(proto, raw, ssl)
+        proto._wrapper = wrapper
+        proto._raw_t = raw
+        proto._running = True
+        proto._hs = True
+        proto._app_connected = True
+        proto._ap = AppProtocol()
+        return proto, wrapper
+
+    # 1. resume_writing() is the retry trigger that completes a deferred EOF.
+    raw = RecordingRaw()
+    proto, wrapper = make_proto(
+        [ssl.SSLWantReadError(), ssl.SSLWantReadError(), 7], raw
+    )
+    wrapper.write(b"payload")
+    wrapper.write_eof()
+    assert raw.eof_calls == 0
+    with pytest.raises(RuntimeError, match="after write_eof"):
+        wrapper.write(b"late")
+
+    proto.resume_writing()
+    assert raw.eof_calls == 1
+    assert proto._ap.resume_calls == 1
+
+    # 2. _r() retry wiring also completes a deferred EOF.
+    class ReadWantSSLObj(_FakeSSLObj):
+        def read(self, _n):
+            raise ssl.SSLWantReadError()
+
+    raw_read = RecordingRaw()
+    proto_read = _SSLProtocol(
+        None,
+        ssl,
+        sslobj=ReadWantSSLObj([ssl.SSLWantReadError(), ssl.SSLWantReadError(), 7]),
+        incoming=None,
+        outgoing=None,
+        handshake_timeout=0.1,
+    )
+    wrapper_read = _SSLTransportWrapper(proto_read, raw_read, ssl)
+    proto_read._wrapper = wrapper_read
+    proto_read._raw_t = raw_read
+    proto_read._running = True
+    proto_read._hs = True
+    wrapper_read.write(b"payload")
+    wrapper_read.write_eof()
+    assert raw_read.eof_calls == 0
+    proto_read._r()
+    assert raw_read.eof_calls == 1
+
+    # 3. A fatal SSLError during the deferred flush must tear down cleanly
+    #    without raising RuntimeError out of resume_writing() or notifying the
+    #    app protocol afterward.
+    raw_fatal = RecordingRaw()
+    proto_fatal, wrapper_fatal = make_proto(
+        [ssl.SSLWantReadError(), ssl.SSLWantReadError(), ssl.SSLError("boom")],
+        raw_fatal,
+    )
+    wrapper_fatal.write(b"payload")
+    wrapper_fatal.write_eof()
+    assert raw_fatal.eof_calls == 0
+    proto_fatal.resume_writing()
+    assert wrapper_fatal._fatal_closed is True
+    assert raw_fatal.eof_calls == 0
+    assert raw_fatal.closed is True
+    assert proto_fatal._ap.resume_calls == 0
 
 
 def test_bug468_resume_writing_flushes_buffer_before_app_callback():

@@ -53,8 +53,11 @@ class _SSLTransportWrapper:
         self._ssl_protocol = ssp
         self._write_buffer = _WriteBuffer()
         self._eof_pending = False
+        self._eof_called = False
 
     def write(self, data):
+        if self._eof_called:
+            raise RuntimeError("Cannot call write() after write_eof()")
         if not data or self._closing:
             return
         view = memoryview(bytes(data))
@@ -272,14 +275,16 @@ class _SSLTransportWrapper:
             return
         if self._write_buffer:
             self._flush_write_buffer()
-            if self._write_buffer:
+            if self._fatal_closed or self._write_buffer:
                 return
         if self._ssp is not None:
             self._ssp._f()
+            if self._fatal_closed:
+                return
             outgoing = getattr(self._ssp, "_outgoing", None)
             if outgoing is not None and outgoing.pending:
                 return
-        if self._write_buffer:
+        if self._write_buffer or self._fatal_closed:
             return
         self._eof_pending = False
         self._raw_t.write_eof()
@@ -288,8 +293,9 @@ class _SSLTransportWrapper:
         # BUG-505: flush buffered plaintext/ciphertext first; if SSL or the
         # raw transport is paused, leave EOF pending and retry from the
         # protocol resume/read paths instead of sending FIN ahead of data.
-        if self._eof_pending:
+        if self._closing or self._eof_called:
             return
+        self._eof_called = True
         self._eof_pending = True
         self._maybe_finish_write_eof()
 
@@ -554,8 +560,12 @@ class _SSLProtocol(asyncio.BufferedProtocol):
         # application protocol so synchronous writes stay in FIFO order.
         if self._wrapper is not None:
             self._wrapper._flush_write_buffer()
+            if self._wrapper._fatal_closed:
+                return
         self._f()
         if self._wrapper is not None:
+            if self._wrapper._fatal_closed:
+                return
             self._wrapper._maybe_finish_write_eof()
         if (
             self._wrapper is not None
@@ -638,10 +648,16 @@ class _SSLProtocol(asyncio.BufferedProtocol):
             self._f()
         if self._wrapper is not None:
             self._wrapper._maybe_finish_write_eof()
+            if self._wrapper._fatal_closed:
+                return
         if self._write_wants_read and self._wrapper is not None:
             self._write_wants_read = False
             self._wrapper._flush_write_buffer()
+            if self._wrapper._fatal_closed:
+                return
             self._f()
+            if self._wrapper._fatal_closed:
+                return
             self._wrapper._maybe_finish_write_eof()
             if self._wrapper._closing and not self._wrapper._write_buffer:
                 self._wrapper._start_shutdown()
