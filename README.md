@@ -17,7 +17,7 @@ Talyn prioritizes **correctness, complete system safety, and high usability** ov
 ## 🚀 Features
 
 - **Realistic Speed**: Designed to deliver solid and reliable I/O performance on Linux by leveraging `io_uring`'s native kernel-side asynchronous completion queues.
-- **Robust & Crash-Resistant**: Meticulously hardened against circular reference memory leaks, stack alignment faults, signal interrupt deadlocks, use-after-free bugs, and foreign-thread GIL starvation in the runner's idle wait (508 bugs identified across audit passes — 491 fixed, 15 marked false positives, 2 open: BUG-414, a measured CPython-side per-task churn high-water tracked by the leak gate, and BUG-417, pending consumer-host revalidation).
+- **Robust & Crash-Resistant**: Meticulously hardened against circular reference memory leaks, stack alignment faults, signal interrupt deadlocks, use-after-free bugs, and foreign-thread GIL starvation in the runner's idle wait (509 bugs identified across audit passes — 492 fixed, 15 marked false positives, 2 open: BUG-414, a measured CPython-side per-task churn high-water tracked by the leak gate, and BUG-417, pending consumer-host revalidation).
 - **Full Asyncio Compatibility**: Passes 100% of standard Python `asyncio`, `subprocess`, `transports`, and connection-lifecycle test suites.
 - **Offline AST Bug Hunter & Linter**: Enforces strict invariant safety rules (preventing memory leaks, discarded syscalls, panics, and UAFs) via a built-in, sub-second Zig and Python AST static analyzer (`zig build lint`).
 - **Open Knowledge Documentation**: Built with comprehensive architectural mandates, lessons learned, and bug tracking under Google Open Knowledge Format (OKF v0.2).
@@ -350,6 +350,12 @@ asyncio.run(main())
 
 ---
 
+## 📝 Release & Compatibility Notes
+
+- **TLS handshake timeouts (`BUG-495` / `BUG-506`, v0.11.6+)**: Passing `ssl_handshake_timeout=None` now consistently defaults to **60 seconds** on every TLS path (`start_tls`, TCP and Unix clients, accepted sockets, TCP and Unix servers), matching CPython's `sslproto`. Handshake timeout failures raise **`ConnectionAbortedError`** consistently (also matching CPython); callers that previously caught `TimeoutError` from `start_tls()` or Unix SSL client handshakes should catch `ConnectionAbortedError` (or its base `OSError`).
+
+---
+
 ## 💝 Historical Credits & Origin
 
 Talyn is spun off from **[Leviathan](https://github.com/kython28/leviathan)**, an event loop originally pioneered by **[Enrique Mora](https://github.com/kython28)**. Enrique Mora's creative spark and vision of merging Zig, `io_uring`, and `asyncio` laid the critical foundation and architecture of this project.
@@ -369,7 +375,7 @@ To honor the project's roots and Enrique's early work:
 
 ## 📖 Project Story & Documentation
 
-- **[Master Documentation Index](docs/index.md)** — Architectural mandates, bug tracker (508 bugs: 491 fixed, 15 false positives, 2 open), and lessons learned under OKF v0.2.
+- **[Master Documentation Index](docs/index.md)** — Architectural mandates, bug tracker (509 bugs: 492 fixed, 15 false positives, 2 open), and lessons learned under OKF v0.2.
 - **[Development Journey](docs/development/development-journey.md)** — The full story: from discovery to challenges, the shift from "ultra-fast" to "realistic fast and stable", and how Talyn was built.
 - **[Why Talyn?](docs/development/talyn-naming.md)** — The personal story and meaning behind the new name.
 
