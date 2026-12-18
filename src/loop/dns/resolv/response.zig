@@ -108,7 +108,7 @@ pub fn queue_next_response_read(server_data: *ServerQueryData) !void {
 
 /// io_uring completion callback for each individual DNS query write.
 /// Sends the next query if one is pending; otherwise starts reading responses.
-pub fn on_query_sent(data: *const CallbackManager.CallbackData) !void {
+fn on_query_sent_impl(data: *const CallbackManager.CallbackData) !void {
     const io_uring_err = data.io_uring_err();
 
     const server_data: *ServerQueryData = @ptrCast(@alignCast(data.user_data.?));
@@ -178,7 +178,7 @@ fn reject_slot_response_and_continue(server_data: *ServerQueryData, matched_slot
     try finish_or_continue_response_read(server_data);
 }
 
-pub fn process_dns_response(data: *const CallbackManager.CallbackData) !void {
+fn process_dns_response_impl(data: *const CallbackManager.CallbackData) !void {
     const io_uring_err = data.io_uring_err();
     const io_uring_res = data.io_uring_res();
 
@@ -398,6 +398,91 @@ pub fn process_dns_response(data: *const CallbackManager.CallbackData) !void {
     // resolve if answers are present or this was the last outstanding server
     // (BUG-384 / BUG-317), then release.
     try finish_or_continue_response_read(server_data);
+}
+
+/// BUG-510: OOM while processing a DNS response/query callback must settle
+/// the lookup instead of escaping as a callback error. Settle here without
+/// returning an error so the callback manager does not invoke the generic
+/// cleanup a second time; ServerQueryData.release() is idempotent and ensures
+/// the user callbacks always run even in OOM conditions.
+fn settle_dns_oom(data: *const CallbackManager.CallbackData, err: anyerror) anyerror!void {
+    if (err == error.OutOfMemory) {
+        if (data.user_data) |user_data| {
+            const server_data: *ServerQueryData = @ptrCast(@alignCast(user_data));
+            server_data.release();
+            return;
+        }
+    }
+    return err;
+}
+
+pub fn on_query_sent(data: *const CallbackManager.CallbackData) !void {
+    on_query_sent_impl(data) catch |err| {
+        return settle_dns_oom(data, err);
+    };
+}
+
+pub fn process_dns_response(data: *const CallbackManager.CallbackData) !void {
+    process_dns_response_impl(data) catch |err| {
+        return settle_dns_oom(data, err);
+    };
+}
+
+test "BUG-510: process_dns_response settles lookup on PTR parse OOM" {
+    const allocator = std.testing.allocator;
+    const loop = try allocator.create(Loop);
+    defer allocator.destroy(loop);
+    try loop.init(allocator, 64);
+    defer loop.release();
+
+    const control_data = try allocator.create(ControlData);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    control_data.* = ControlData{
+        .allocator = allocator,
+        .arena = std.heap.ArenaAllocator.init(failing.allocator()),
+        .loop = loop,
+        .user_callbacks = .empty,
+        .record = undefined,
+        .queries_data = undefined,
+        .tasks_finished = 0,
+        .resolved = false,
+        .record_evicted = true,
+        .node = null,
+    };
+
+    var slots: [1]QuerySlot = .{.{ .id = 0x9ABC, .len = 19, .answered = false }};
+    const question = [_]u8{ 0x01, 'p', 0x00, 0x00, 0x0C, 0x00, 0x01 };
+    @memcpy(slots[0].buf[12..19], &question);
+    var host_credits = [_]u16{0};
+    var servers = [_]ServerQueryData{.{
+        .loop = loop,
+        .socket_fd = -1,
+        .hostnames_array = .{ .array = &.{}, .len = 1 },
+        .control_data = control_data,
+        .queries = &slots,
+        .responses_per_hostname = &host_credits,
+        .results = .empty,
+        .ptr_results = .empty,
+        .responses_received = 0,
+    }};
+    control_data.queries_data = servers[0..];
+
+    // Valid single-answer PTR response; Parsers.parse_name fails OOM via the
+    // failing arena allocator (fail_index = 0).
+    const pkt = [_]u8{
+        0x9A, 0xBC, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x01, 'p',  0x00, 0x00, 0x0C, 0x00, 0x01,
+        0xC0, 0x0C, 0x00, 0x0C, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x2D, 0x00, 0x04, 0x02, 'o',  'k',  0x00,
+    };
+    @memcpy(servers[0].recv_buf[0..pkt.len], &pkt);
+
+    var cb_data: CallbackManager.CallbackData = .{ .user_data = &servers[0] };
+    cb_data.set_io(@intCast(pkt.len), .SUCCESS);
+
+    // Must return success after settling the server, not propagate OOM.
+    try process_dns_response(&cb_data);
+    try std.testing.expect(servers[0].finished);
 }
 
 test "mark_resolved_and_execute_user_callbacks is idempotent (BUG-316)" {

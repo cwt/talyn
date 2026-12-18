@@ -1,7 +1,7 @@
 ---
 type: index
 title: "Bug Tracker — talyn"
-description: "Individual bug entries for talyn, one file per bug. 508 bugs (numbered 1–509) discovered across audit passes."
+description: "Individual bug entries for talyn, one file per bug. 509 bugs (numbered 1–510) discovered across audit passes."
 timestamp: "2026-12-18T00:26:26+07:00"
 ---
 
@@ -16,22 +16,22 @@ Sorted by bug number. See individual bug files for details.
 | Severity | Count |
 |---|---:|
 | Critical | 69 |
-| High | 168 |
+| High | 169 |
 | Medium-High | 39 |
 | Medium | 101 |
 | Medium-Mid | 11 |
 | Medium-Low | 22 |
 | Low | 98 |
-| **Total** | **508** |
+| **Total** | **509** |
 
 ## Summary by Status
 
 | Status | Count |
 |---|---:|
-| Fixed | 491 |
+| Fixed | 492 |
 | Open | 2 |
 | False Positive | 15 |
-| **Total** | **508** |
+| **Total** | **509** |
 
 ## All Bugs
 
@@ -545,3 +545,4 @@ Sorted by bug number. See individual bug files for details.
 | [507](507.md) | subprocess_exec still classifies stream protocol with hasattr(protocol, "stdin") | Low | Fixed |
 | [508](508.md) | connect_accepted_socket leaks sock on SSL timeout/context validation and protocol_factory failures | Medium | Fixed |
 | [509](509.md) | Parked-runner regression gate lacks active user IO/timer shape | Low | Fixed |
+| [510](510.md) | DNS response-processing OOM escapes callback and can leave lookup unsettled | High | Fixed |
