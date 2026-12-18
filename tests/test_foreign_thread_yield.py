@@ -217,7 +217,13 @@ def test_active_user_io_parked_loop_yields_foreign_thread() -> None:
             thread = threading.Thread(target=worker, daemon=True)
             thread.start()
             try:
-                await done
+                try:
+                    await asyncio.wait_for(done, timeout=5.0)
+                except asyncio.TimeoutError:
+                    pytest.fail(
+                        "active-IO parked loop did not deliver the foreign "
+                        "thread wake within 5s"
+                    )
             finally:
                 thread.join(timeout=5)
         finally:
