@@ -3,7 +3,7 @@ type: article
 title: Talyn Development Journey
 description: The complete historical narrative and timeline of developing Talyn, sorted chronologically from the latest release back to the project's inception.
 tags: [history, documentation, journey, roadmap]
-timestamp: 2026-12-17T00:00:00Z
+timestamp: 2026-12-18T00:00:00Z
 ---
 
 # Talyn Development Journey
@@ -32,6 +32,19 @@ Rather than maintaining separate version forks, Talyn adopted a portable common-
 - **Build-Level C Translation**: Defined `src/c_python.h` containing all necessary C definitions and configured `build.zig` to translate it using `b.addTranslateC` for both compilers, maintaining strict adherence to TALYN-001.
 - **Strictly Confined Version Branching**: All compiler-specific branching is confined to `build.zig` (for `OptimizeMode` casing) and `tools/linter/` (for AST parsing options). Zero version checks leak into core domain code.
 - **Validation**: All 66 Zig unit tests, AST linter rules, and the complete 4-interpreter test matrix (`./scripts/test_all.sh --starburst --verbose`) pass with zero regressions on both Zig 0.16.0 and Zig 0.17.0.
+
+---
+
+## v0.11.7 — Review Follow-Up Hardening (BUG-500..510)
+
+**v0.11.7** is a focused hardening patch covering the 16 follow-up commits after `v0.11.6` (`revs 1354–1369` plus version bump): it resolves **11 tracked issues** (`BUG-500..510`) and closes the edge caveats found in two subsequent reviews, bringing the tracker to **492 Fixed / 15 False Positive / 2 Open** (`BUG-414` and `BUG-417`) across **509** tracked issues (`1–510`, skipping `97`):
+
+- **Subprocess & pipe hardening (`BUG-500`, `BUG-502`, `BUG-503`, `BUG-507`)**: Tracked `_WritePipeTransport` in-flight chunks across blocking `flush()`/`drain()`/`write_eof()`/`close()`; completed pidfd returncode-OOM teardown without hanging or stale-PID `SIGKILL`; removed fabricated `-1` native exits, delivered `connection_lost` on cancelled watchers, and killed/reaped still-running children on cancellation/close fallback; unified protocol detection on `isinstance(SubprocessStreamProtocol)`.
+- **Runner & signal path (`BUG-501`, `BUG-509`)**: Fetched already-harvested CQEs before propagating pending Python signal errors so caught `KeyboardInterrupt` cannot strand completions; added an active user-IO/timer parked-loop foreign-thread yield test with bounded timeout.
+- **SSL/TLS (`BUG-505`, `BUG-506`, `BUG-508`)**: Fixed `write_eof()` FIN ordering and write-after-EOF rejection, guarded deferred-flush fatal SSLError on retry paths, unified the 60s handshake timeout default, documented the `ConnectionAbortedError` compatibility change, and closed accepted sockets on all setup/validation/`protocol_factory` failures.
+- **Python C-API & DNS (`BUG-504`, `BUG-510`)**: Changed all remaining `PyArg_ParseTuple`/`PyArg_ParseTupleAndKeywords` checks to `== 0`; explicitly settled DNS response/query callbacks on OOM with a `FailingAllocator` regression test.
+- **Version bump & docs refresh**: Bumped version to **`0.11.7`** in [pyproject.toml](../../pyproject.toml), [build.zig.zon](../../build.zig.zon), and [tools/linter/main.zig](../../tools/linter/main.zig) (`v0.11.7-dev`); refreshed [README.md](../../README.md), [bugs/index.md](bugs/index.md), and [log.md](log.md).
+- **Validation**: `./scripts/test_all.sh --python=3.13,3.13t,3.14,3.14t,3.15,3.15t --starburst --zig16=/usr/bin/zig --zig17=/opt/zig/0.17.1/zig --verbose` green (`14 passed, 0 failed`, 8m 25s; `577 passed, 1 xfailed` on non-free-threaded Pythons and `576 passed, 1 skipped, 1 xfailed` on free-threaded Pythons, all stdlib `asyncio` suites green, `168/168` Zig unit tests on both compilers, lint 0 violations).
 
 ---
 

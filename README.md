@@ -352,6 +352,7 @@ asyncio.run(main())
 
 ## 📝 Release & Compatibility Notes
 
+- **v0.11.7 hardening follow-ups (`BUG-500`–`BUG-510`)**: Hardened subprocess stdin flush/EOF ordering, pidfd cancellation/reaping/OOM teardown, stream-protocol detection, and accepted-socket cleanup; preserved harvested CQEs across signal delivery in the runner; tightened SSL `write_eof()`/deferred-shutdown behavior and handshake-timeout consistency; swept all `PyArg_Parse*` failure checks; added active-IO parked-loop coverage; and explicitly settled DNS callbacks on OOM.
 - **TLS handshake timeouts (`BUG-495` / `BUG-506`, v0.11.6+)**: Passing `ssl_handshake_timeout=None` now consistently defaults to **60 seconds** on every TLS path (`start_tls`, TCP and Unix clients, accepted sockets, TCP and Unix servers), matching CPython's `sslproto`. Handshake timeout failures raise **`ConnectionAbortedError`** consistently (also matching CPython); callers that previously caught `TimeoutError` from `start_tls()` or Unix SSL client handshakes should catch `ConnectionAbortedError` (or its base `OSError`).
 
 ---

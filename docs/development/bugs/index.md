@@ -2,7 +2,7 @@
 type: index
 title: "Bug Tracker — talyn"
 description: "Individual bug entries for talyn, one file per bug. 509 bugs (numbered 1–510) discovered across audit passes."
-timestamp: "2026-12-18T00:26:26+07:00"
+timestamp: "2026-12-18T22:08:15+07:00"
 ---
 
 # Bugs — talyn
