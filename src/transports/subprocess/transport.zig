@@ -456,31 +456,51 @@ fn reap_child_sync(pid: std.posix.pid_t, pidfd: std.posix.fd_t) ?i32 {
     }
 }
 
-fn finish_cancelled_pidfd(transport: *SubprocessTransportObject) void {
-    // BUG-503: A cancelled/CANCELED watcher must still settle the transport
-    // and notify its protocol exactly once. If the child already exited,
-    // collect its real status; otherwise mark closed and report connection
-    // loss without fabricating a returncode.
+fn poll_child_status(transport: *SubprocessTransportObject) ?i32 {
+    var siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
     if (transport.pidfd >= 0) {
-        var siginfo = std.mem.zeroes(std.os.linux.siginfo_t);
         const r = std.os.linux.waitid(.PIDFD, transport.pidfd, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOHANG, null);
-        if (r == 0) {
-            if (classify_subprocess_siginfo(&siginfo)) |rc| {
+        if (r == 0) return classify_subprocess_siginfo(&siginfo);
+        return null;
+    }
+    if (transport.pid > 0) {
+        const r = std.os.linux.waitid(.PID, transport.pid, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOHANG, null);
+        if (r == 0) return classify_subprocess_siginfo(&siginfo);
+    }
+    return null;
+}
+
+fn finish_failed_pidfd(transport: *SubprocessTransportObject, kill_child: bool) void {
+    // BUG-503: Watcher failure/cancellation must not orphan a still-running
+    // child or fabricate a returncode of -1. Prefer a real reaped status; if
+    // none can be collected, settle the transport without a returncode so
+    // Python waiters fail explicitly instead of receiving fake data.
+    if (transport.returncode == null) {
+        if (poll_child_status(transport)) |rc| {
+            finish_pidfd_exit(transport, rc);
+            return;
+        }
+        if (kill_child and transport.pid > 0) {
+            _ = std.os.linux.kill(transport.pid, std.os.linux.SIG.KILL);
+            if (reap_child_sync(transport.pid, transport.pidfd)) |rc| {
                 finish_pidfd_exit(transport, rc);
                 return;
             }
         }
     }
-    if (!transport.closed) {
-        transport.closed = true;
-        dispatch_subprocess_connection_lost_once(transport, null);
-    } else {
-        dispatch_subprocess_connection_lost_once(transport, null);
-    }
+    transport.closed = true;
+    transport.pid = -1;
+    dispatch_subprocess_connection_lost_once(transport, null);
     close_pidfd(transport);
     const old_popen = transport.popen;
     transport.popen = null;
     python_c.py_xdecref(old_popen);
+}
+
+fn finish_cancelled_pidfd(transport: *SubprocessTransportObject) void {
+    // BUG-503: Kill and reap a still-running child when its watcher is
+    // cancelled, then deliver real exit status/connection_lost.
+    finish_failed_pidfd(transport, true);
 }
 
 fn finish_pidfd_exit(transport: *SubprocessTransportObject, rc: i32) void {
@@ -550,13 +570,13 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
         } else {
             std.log.warn("pidfd_exit_callback: poll failed with {s}", .{@tagName(io_uring_err)});
         }
-        finish_pidfd_exit(transport, -1);
+        finish_failed_pidfd(transport, true);
         success = true;
         return;
     }
 
     if (transport.pidfd < 0) {
-        finish_pidfd_exit(transport, -1);
+        finish_failed_pidfd(transport, true);
         success = true;
         return;
     }
@@ -590,7 +610,7 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
             // through to read siginfo.code. EINTR is already handled above.
             std.log.warn("pidfd_exit_callback: waitid failed with {s}", .{@tagName(err)});
         }
-        finish_pidfd_exit(transport, -1);
+        finish_failed_pidfd(transport, err != .CHILD);
         success = true;
         return;
     }
@@ -604,7 +624,7 @@ fn pidfd_exit_callback(data: *const CallbackManager.CallbackData) !void {
             return;
         } else |rearm_err| {
             std.log.warn("pidfd_exit_callback: re-arm after WNOHANG no-state-change failed: {s}", .{@errorName(rearm_err)});
-            finish_pidfd_exit(transport, -1);
+            finish_failed_pidfd(transport, true);
             success = true;
             return;
         }

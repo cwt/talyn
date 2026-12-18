@@ -383,6 +383,11 @@ def test_bug503_cancelled_pidfd_callback_notifies_connection_lost() -> None:
         loop.close()
         assert protocol.closed.done()
         assert protocol.closed.result() is None
+        # BUG-503 follow-up: cancellation must kill/reap the running child and
+        # deliver its real exit status, not orphan it or fabricate -1.
+        assert protocol.exit_code == -9
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
     finally:
         if not loop.is_closed():
             loop.close()
